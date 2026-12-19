@@ -1,9 +1,13 @@
 import {
+  assertNoOutputFileNameCollisions,
   getPreviousDeploymentDirectory,
   getSongDiffFromManifest,
+  normalizeOutputFileNameKey,
+  toProPresenterFileName,
   transformManifestToHashMapForFasterRetrievals,
 } from './converterService';
 import { parseDateFromVersionedDir } from './core';
+import { DeployableSong, Song } from './types';
 
 jest
   .useFakeTimers()
@@ -20,7 +24,99 @@ const ANY_SINGLE_FILE_MANIFEST = {
   ],
 };
 
+const anyDeployableSong = (
+  id: string,
+  fileName: string,
+  sourcePath?: string,
+): DeployableSong => ({
+  song: { id } as Song,
+  fileName,
+  fileAsText: '',
+  sourcePath,
+});
+
+const getCollisionError = (songs: DeployableSong[]) => {
+  try {
+    assertNoOutputFileNameCollisions(songs);
+  } catch (error) {
+    return (error as Error).message;
+  }
+
+  return undefined;
+};
+
 describe('converterService', () => {
+  describe('toProPresenterFileName', () => {
+    it.each([
+      ['Song.txt', 'Song.pro'],
+      ['Song.TXT', 'Song.pro'],
+      ['Song.txt.txt', 'Song.txt.pro'],
+    ])('maps "%s" to "%s"', (fileName, expected) => {
+      expect(toProPresenterFileName(fileName)).toBe(expected);
+    });
+  });
+
+  describe('normalizeOutputFileNameKey', () => {
+    it('folds case and Unicode composition but keeps "ß"', () => {
+      expect(normalizeOutputFileNameKey('Ca\u0302ntare.TXT')).toBe(
+        'c\u00e2ntare.pro',
+      );
+      expect(normalizeOutputFileNameKey('Maße.txt')).toBe('maße.pro');
+    });
+  });
+
+  describe('assertNoOutputFileNameCollisions', () => {
+    it('accepts distinct output file names', () => {
+      expect(
+        getCollisionError([
+          anyDeployableSong('1', 'Maße.txt'),
+          anyDeployableSong('2', 'Masse.txt'),
+          anyDeployableSong('3', 'Other.txt'),
+        ]),
+      ).toBeUndefined();
+    });
+
+    it('rejects the same file name in different folders, naming both songs', () => {
+      const message = getCollisionError([
+        anyDeployableSong('1', 'Song.txt', 'dirA/Song.txt'),
+        anyDeployableSong('2', 'Song.txt', 'dirB/Song.txt'),
+      ]);
+
+      expect(message).toContain('song.pro');
+      expect(message).toContain('id: 1');
+      expect(message).toContain('id: 2');
+      expect(message).toContain('dirA/Song.txt');
+      expect(message).toContain('dirB/Song.txt');
+    });
+
+    it.each([
+      ['case only', 'Song.txt', 'song.txt'],
+      ['NFC vs NFD', 'Ca\u0302ntare.txt', 'C\u00e2ntare.txt'],
+      ['extension case', 'Song.txt', 'Song.TXT'],
+    ])('rejects a %s collision', (_, first, second) => {
+      expect(
+        getCollisionError([
+          anyDeployableSong('1', first),
+          anyDeployableSong('2', second),
+        ]),
+      ).toBeDefined();
+    });
+
+    it('lists every colliding group', () => {
+      const message = getCollisionError([
+        anyDeployableSong('1', 'A.txt'),
+        anyDeployableSong('2', 'a.txt'),
+        anyDeployableSong('3', 'B.txt'),
+        anyDeployableSong('4', 'b.TXT'),
+        anyDeployableSong('5', 'C.txt'),
+      ]);
+
+      expect(message).toContain('"a.pro"');
+      expect(message).toContain('"b.pro"');
+      expect(message).not.toContain('"c.pro"');
+    });
+  });
+
   describe('getPreviousDeploymentDirectory', () => {
     it('should work correctly', () => {
       expect(
@@ -293,6 +389,29 @@ describe('converterService', () => {
           ],
         }
       `);
+    });
+
+    it('regenerates every surviving song of a previously colliding output file name', () => {
+      const { newOrUpdatedSongs } = getSongDiffFromManifest(
+        {
+          updatedOn: '',
+          inventory: [
+            { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
+            { id: '2', fileName: 'Ingenunchiat (2).txt', contentHash: 'h2' },
+            { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
+          ],
+        },
+        {
+          updatedOn: '',
+          inventory: [
+            { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
+            { id: '2', fileName: 'Ingenunchiat.txt', contentHash: 'h2' },
+            { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
+          ],
+        },
+      );
+
+      expect(newOrUpdatedSongs.map(({ id }) => id).sort()).toEqual(['1', '2']);
     });
   });
 });

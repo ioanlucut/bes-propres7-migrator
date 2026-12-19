@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { isEmpty, isEqual } from 'lodash';
+import { groupBy, isEmpty, isEqual } from 'lodash';
 import recursive from 'recursive-readdir';
 import { Presentation } from '../proto/presentation';
 import {
@@ -12,7 +12,6 @@ import {
   MANIFEST_FILE_NAME,
   PRO_EXTENSION,
   SONGS_TO_BE_DELETED_FILE_NAME,
-  TXT_EXTENSION,
 } from './constants';
 import {
   getClosestVersionedDir,
@@ -28,6 +27,46 @@ import {
 import { parseSong } from './songsParser';
 import { generateManifest } from './manifestGenerator';
 
+const TRAILING_TXT_EXTENSION = /\.txt$/i;
+
+export const toProPresenterFileName = (fileName: string) =>
+  fileName.replace(TRAILING_TXT_EXTENSION, PRO_EXTENSION);
+
+// NFC + lowercase, the same key ProPresenter builds for `core_path_key`; the macOS sync engine uses the same rule.
+export const normalizeOutputFileNameKey = (fileName: string) =>
+  toProPresenterFileName(fileName).normalize('NFC').toLowerCase();
+
+const getCollidingGroups = <T extends { fileName: string }>(entries: T[]) =>
+  Object.entries(
+    groupBy(entries, ({ fileName }) => normalizeOutputFileNameKey(fileName)),
+  ).filter(([, group]) => group.length > 1);
+
+export const assertNoOutputFileNameCollisions = (songs: DeployableSong[]) => {
+  const collidingGroups = getCollidingGroups(songs);
+
+  if (isEmpty(collidingGroups)) {
+    return;
+  }
+
+  const details = collidingGroups
+    .map(
+      ([outputFileName, group]) =>
+        `"${outputFileName}" is written by: ${group
+          .map(
+            ({ song: { id }, fileName, sourcePath }) =>
+              `{id: ${id}, fileName: "${fileName}"${
+                sourcePath ? `, sourcePath: "${sourcePath}"` : ''
+              }}`,
+          )
+          .join(', ')}`,
+    )
+    .join('; ');
+
+  throw new Error(
+    `Several songs would write the same .pro file (ProPresenter ignores case and Unicode composition); rename them: ${details}`,
+  );
+};
+
 export const getConvertedAndWrittenToLocalOutDirSongs = (
   songsToGenerate: DeployableSong[],
   dir: string,
@@ -36,7 +75,7 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
   songsToGenerate.map(({ fileName, song }) => {
     const songInProPresenter7Format = convertSongToProPresenter7(song, config);
 
-    const songFileName = fileName.replace(TXT_EXTENSION, PRO_EXTENSION);
+    const songFileName = toProPresenterFileName(fileName);
     const songFilePath = path.join(dir, songFileName);
 
     fs.writeFileSync(
@@ -93,6 +132,13 @@ export const getSongDiffFromManifest = (
     newManifest.inventory,
   );
 
+  // A legacy manifest may hold songs that overwrote each other's .pro file; regenerate all of them
+  const previouslyCollidingIds = new Set(
+    getCollidingGroups(previousManifest.inventory).flatMap(([, group]) =>
+      group.map(({ id }) => id),
+    ),
+  );
+
   const newOrUpdatedSongs = newManifest.inventory.filter(function ({
     id,
     fileName,
@@ -104,8 +150,11 @@ export const getSongDiffFromManifest = (
       !isNewSong && !isEqual(maybePreviousSong?.contentHash, contentHash);
     const isFileNameChanged =
       !isNewSong && !isEqual(previousManifestHashMap[id]?.fileName, fileName);
+    const wasColliding = previouslyCollidingIds.has(id);
 
-    return isNewSong || isExistingSongChanged || isFileNameChanged;
+    return (
+      isNewSong || isExistingSongChanged || isFileNameChanged || wasColliding
+    );
   });
 
   const toBeRemovedFileNames = previousManifest.inventory
@@ -126,9 +175,10 @@ export const getDeployableSongs = async (sourceDir: string) =>
   (await recursive(sourceDir, [DS_STORE_FILE])).map((filePath) => {
     const fileAsText = fs.readFileSync(filePath).toString();
     const fileName = path.basename(filePath);
+    const sourcePath = path.relative(sourceDir, filePath);
     const song = parseSong(fileAsText);
 
-    return { song, fileName, fileAsText } as DeployableSong;
+    return { song, fileName, fileAsText, sourcePath } as DeployableSong;
   });
 
 export const getBasicDeploymentInfo = async (
@@ -151,6 +201,8 @@ export const getBasicDeploymentInfo = async (
       )}`,
     );
   }
+
+  assertNoOutputFileNameCollisions(deployableSongs);
 
   const currentManifest = {
     inventory: await generateManifest(deployableSongs),

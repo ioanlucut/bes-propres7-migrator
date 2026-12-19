@@ -146,6 +146,8 @@ export type DeployableSong = {
   song: Song;
   fileName: string;
   fileAsText: string;
+  // Path relative to the source directory, e.g. `dirA/Song.txt`
+  sourcePath?: string;
 };
 
 export type ConvertedFileStats = {

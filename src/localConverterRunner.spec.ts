@@ -46,11 +46,12 @@ describe('localConverterRunner', () => {
   let baseLocalDir: string;
   let consoleLogSpy: jest.SpyInstance;
 
-  const writeSong = (fileName: string, id: string, contentHash: string) =>
-    fs.writeFileSync(
-      path.join(sourceDir, fileName),
-      createSongFileContent(id, contentHash),
-    );
+  const writeSong = (fileName: string, id: string, contentHash: string) => {
+    const filePath = path.join(sourceDir, fileName);
+
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, createSongFileContent(id, contentHash));
+  };
 
   const deployAt = async (date: Date) => {
     jest.setSystemTime(date);
@@ -138,5 +139,27 @@ describe('localConverterRunner', () => {
     expect(getLoggedMessages()).toContain(
       'The following songs have been removed: Song B.txt manually.',
     );
+  });
+
+  describe('output file name collisions', () => {
+    it('rejects songs that would write the same .pro file, before writing anything', async () => {
+      writeSong('dirA/Song.txt', 'X', '1');
+      writeSong('dirB/Song.txt', 'Y', '1');
+
+      await expect(deployAt(FIRST_DEPLOYMENT_DATE)).rejects.toThrow(
+        /song\.pro[\s\S]*dirA\/Song\.txt[\s\S]*dirB\/Song\.txt/,
+      );
+      expect(fs.readdirSync(baseLocalDir)).toEqual([]);
+    });
+
+    it('rejects a new collision on an incremental deployment, before writing anything', async () => {
+      await deployAt(FIRST_DEPLOYMENT_DATE);
+      writeSong('Nested/song a.TXT', 'Z', '1');
+
+      await expect(deployAt(SECOND_DEPLOYMENT_DATE)).rejects.toThrow(
+        /song a\.pro/,
+      );
+      expect(fs.readdirSync(baseLocalDir)).toEqual([FIRST_DEPLOYMENT_DIR]);
+    });
   });
 });
