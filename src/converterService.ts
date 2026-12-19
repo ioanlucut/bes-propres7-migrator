@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { groupBy, isEmpty, isEqual, sortBy, uniq } from 'lodash';
+import { isEmpty, isEqual } from 'lodash';
 import recursive from 'recursive-readdir';
 import { Presentation } from '../proto/presentation';
 import {
@@ -27,52 +27,79 @@ import {
 import { parseSong } from './songsParser';
 import { generateManifest } from './manifestGenerator';
 
-const TRAILING_TXT_EXTENSION = /\.txt$/i;
+const TXT_EXTENSION_END_REGEX = /\.txt$/i;
 
-export const toProPresenterFileName = (fileName: string) =>
-  fileName.replace(TRAILING_TXT_EXTENSION, PRO_EXTENSION);
+export const toOutputProFileName = (fileName: string) =>
+  fileName.replace(TXT_EXTENSION_END_REGEX, PRO_EXTENSION);
 
-// NFC + lowercase, the same key ProPresenter builds for `core_path_key`; the macOS sync engine uses the same rule.
-export const normalizeOutputFileNameKey = (fileName: string) => {
-  const outputFileName = toProPresenterFileName(fileName);
-  if (!outputFileName.toLowerCase().endsWith(PRO_EXTENSION)) {
-    return outputFileName.normalize('NFC').toLowerCase();
-  }
-  const stem = outputFileName.slice(0, -PRO_EXTENSION.length);
-  return stem.normalize('NFC').toLowerCase() + PRO_EXTENSION;
+export const toNormalizedOutputFileName = (fileName: string) =>
+  toOutputProFileName(fileName).normalize('NFC').toLowerCase();
+
+export type OutputFileNameCollision = {
+  normalizedOutputFileName: string;
+  entries: {
+    id: string;
+    fileName: string;
+    sourceFilePath?: string;
+  }[];
 };
 
-const getCollidingGroups = <T extends { fileName: string }>(entries: T[]) =>
-  Object.entries(
-    groupBy(entries, ({ fileName }) => normalizeOutputFileNameKey(fileName)),
-  ).filter(([, group]) => group.length > 1);
+export const findOutputFileNameCollisions = (
+  songs: Pick<DeployableSong, 'fileName' | 'sourceFilePath' | 'song'>[],
+): OutputFileNameCollision[] => {
+  const byOutputName = songs.reduce(
+    (groups, { fileName, sourceFilePath, song }) => {
+      const key = toNormalizedOutputFileName(fileName);
+      const entries = groups.get(key) ?? [];
 
-export const assertNoOutputFileNameCollisions = (songs: DeployableSong[]) => {
-  const collidingGroups = getCollidingGroups(songs);
+      entries.push({
+        id: song.id,
+        fileName,
+        sourceFilePath,
+      });
+      groups.set(key, entries);
 
-  if (isEmpty(collidingGroups)) {
+      return groups;
+    },
+    new Map<string, OutputFileNameCollision['entries']>(),
+  );
+
+  return Array.from(byOutputName.entries())
+    .filter(([, entries]) => entries.length > 1)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([normalizedOutputFileName, entries]) => ({
+      normalizedOutputFileName,
+      entries: [...entries].sort((a, b) =>
+        (a.sourceFilePath ?? a.fileName).localeCompare(
+          b.sourceFilePath ?? b.fileName,
+        ),
+      ),
+    }));
+};
+
+export const assertUniqueOutputFileNames = (
+  songs: Pick<DeployableSong, 'fileName' | 'sourceFilePath' | 'song'>[],
+) => {
+  const collisions = findOutputFileNameCollisions(songs);
+
+  if (isEmpty(collisions)) {
     return;
   }
 
-  const details = collidingGroups
+  const details = collisions
     .map(
-      ([outputFileName, group]) =>
-        `"${outputFileName}" is written by: ${sortBy(group, [
-          'sourcePath',
-          'fileName',
-        ])
+      ({ normalizedOutputFileName, entries }) =>
+        `"${normalizedOutputFileName}": ${entries
           .map(
-            ({ song: { id }, fileName, sourcePath }) =>
-              `{id: ${id}, fileName: "${fileName}"${
-                sourcePath ? `, sourcePath: "${sourcePath}"` : ''
-              }}`,
+            ({ id, fileName, sourceFilePath }) =>
+              `${sourceFilePath ?? fileName} (id: ${id})`,
           )
           .join(', ')}`,
     )
     .join('; ');
 
   throw new Error(
-    `Several songs would write the same .pro file (ProPresenter ignores case and Unicode composition); rename them: ${details}`,
+    `Duplicate output .pro file names detected after Unicode NFC normalization and case folding: ${details}`,
   );
 };
 
@@ -80,11 +107,13 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
   songsToGenerate: DeployableSong[],
   dir: string,
   config: Config,
-) =>
-  songsToGenerate.map(({ fileName, song }) => {
+) => {
+  assertUniqueOutputFileNames(songsToGenerate);
+
+  return songsToGenerate.map(({ fileName, song }) => {
     const songInProPresenter7Format = convertSongToProPresenter7(song, config);
 
-    const songFileName = toProPresenterFileName(fileName);
+    const songFileName = toOutputProFileName(fileName);
     const songFilePath = path.join(dir, songFileName);
 
     fs.writeFileSync(
@@ -101,6 +130,7 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
       songFilePath,
     } as ConvertedFileStats;
   });
+};
 
 export const getPreviousDeploymentDirectory = (
   deploymentDate: Date,
@@ -137,12 +167,8 @@ export const getSongDiffFromManifest = (
   const previousManifestHashMap = transformManifestToHashMapForFasterRetrievals(
     previousManifest.inventory,
   );
-
-  // A legacy manifest may hold songs that overwrote each other's .pro file; regenerate all of them
-  const previouslyCollidingIds = new Set(
-    getCollidingGroups(previousManifest.inventory).flatMap(([, group]) =>
-      group.map(({ id }) => id),
-    ),
+  const currentManifestHashMap = transformManifestToHashMapForFasterRetrievals(
+    newManifest.inventory,
   );
 
   const newOrUpdatedSongs = newManifest.inventory.filter(function ({
@@ -156,33 +182,17 @@ export const getSongDiffFromManifest = (
       !isNewSong && !isEqual(maybePreviousSong?.contentHash, contentHash);
     const isFileNameChanged =
       !isNewSong && !isEqual(previousManifestHashMap[id]?.fileName, fileName);
-    const wasColliding = previouslyCollidingIds.has(id);
 
-    return (
-      isNewSong || isExistingSongChanged || isFileNameChanged || wasColliding
-    );
+    return isNewSong || isExistingSongChanged || isFileNameChanged;
   });
 
-  const currentWritersByOutputFileNameKey = groupBy(
-    newManifest.inventory,
-    ({ fileName }) => normalizeOutputFileNameKey(fileName),
-  );
-  const isStillWritten = ({ id, fileName }: SongManifest) => {
-    const writers =
-      currentWritersByOutputFileNameKey[normalizeOutputFileNameKey(fileName)];
-    return writers?.some(
-      (writer) =>
-        writer.id !== id ||
-        toProPresenterFileName(writer.fileName) ===
-          toProPresenterFileName(fileName),
-    );
-  };
-
-  const toBeRemovedFileNames = uniq(
-    previousManifest.inventory
-      .filter((song) => !isStillWritten(song))
-      .map(({ fileName }) => fileName),
-  );
+  const toBeRemovedFileNames = previousManifest.inventory
+    .filter(
+      ({ id, fileName }) =>
+        // File-name has changed
+        !isEqual(currentManifestHashMap[id]?.fileName, fileName),
+    )
+    .map(({ id }) => previousManifestHashMap[id]?.fileName);
 
   return {
     newOrUpdatedSongs,
@@ -194,10 +204,10 @@ export const getDeployableSongs = async (sourceDir: string) =>
   (await recursive(sourceDir, [DS_STORE_FILE])).map((filePath) => {
     const fileAsText = fs.readFileSync(filePath).toString();
     const fileName = path.basename(filePath);
-    const sourcePath = path.relative(sourceDir, filePath);
+    const sourceFilePath = path.relative(sourceDir, filePath);
     const song = parseSong(fileAsText);
 
-    return { song, fileName, fileAsText, sourcePath } as DeployableSong;
+    return { song, fileName, fileAsText, sourceFilePath } as DeployableSong;
   });
 
 export const getBasicDeploymentInfo = async (
@@ -221,7 +231,7 @@ export const getBasicDeploymentInfo = async (
     );
   }
 
-  assertNoOutputFileNameCollisions(deployableSongs);
+  assertUniqueOutputFileNames(deployableSongs);
 
   const currentManifest = {
     inventory: await generateManifest(deployableSongs),

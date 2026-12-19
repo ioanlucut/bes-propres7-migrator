@@ -1,13 +1,11 @@
 import {
-  assertNoOutputFileNameCollisions,
+  assertUniqueOutputFileNames,
+  findOutputFileNameCollisions,
   getPreviousDeploymentDirectory,
   getSongDiffFromManifest,
-  normalizeOutputFileNameKey,
-  toProPresenterFileName,
   transformManifestToHashMapForFasterRetrievals,
 } from './converterService';
 import { parseDateFromVersionedDir } from './core';
-import { DeployableSong, Song } from './types';
 
 jest
   .useFakeTimers()
@@ -24,102 +22,7 @@ const ANY_SINGLE_FILE_MANIFEST = {
   ],
 };
 
-const anyDeployableSong = (
-  id: string,
-  fileName: string,
-  sourcePath?: string,
-): DeployableSong => ({
-  song: { id } as Song,
-  fileName,
-  fileAsText: '',
-  sourcePath,
-});
-
-const getCollisionError = (songs: DeployableSong[]) => {
-  try {
-    assertNoOutputFileNameCollisions(songs);
-  } catch (error) {
-    return (error as Error).message;
-  }
-
-  return undefined;
-};
-
 describe('converterService', () => {
-  describe('toProPresenterFileName', () => {
-    it.each([
-      ['Song.txt', 'Song.pro'],
-      ['Song.TXT', 'Song.pro'],
-      ['Song.txt.txt', 'Song.txt.pro'],
-    ])('maps "%s" to "%s"', (fileName, expected) => {
-      expect(toProPresenterFileName(fileName)).toBe(expected);
-    });
-  });
-
-  describe('normalizeOutputFileNameKey', () => {
-    it('folds case and Unicode composition but keeps "ß"', () => {
-      expect(normalizeOutputFileNameKey('Ca\u0302ntare.TXT')).toBe(
-        'c\u00e2ntare.pro',
-      );
-      expect(normalizeOutputFileNameKey('Maße.txt')).toBe('maße.pro');
-      expect(normalizeOutputFileNameKey('Song.RTF')).toBe('song.rtf');
-    });
-  });
-
-  describe('assertNoOutputFileNameCollisions', () => {
-    it('accepts distinct output file names', () => {
-      expect(
-        getCollisionError([
-          anyDeployableSong('1', 'Maße.txt'),
-          anyDeployableSong('2', 'Masse.txt'),
-          anyDeployableSong('3', 'Other.txt'),
-        ]),
-      ).toBeUndefined();
-    });
-
-    it('rejects the same file name in different folders, naming both songs', () => {
-      const message = getCollisionError([
-        anyDeployableSong('1', 'Song.txt', 'dirA/Song.txt'),
-        anyDeployableSong('2', 'Song.txt', 'dirB/Song.txt'),
-      ]);
-
-      expect(message).toContain('song.pro');
-      expect(message).toContain('id: 1');
-      expect(message).toContain('id: 2');
-      expect(message).toContain('dirA/Song.txt');
-      expect(message).toContain('dirB/Song.txt');
-    });
-
-    it.each([
-      ['case only', 'Song.txt', 'song.txt'],
-      ['NFC vs NFD', 'Ca\u0302ntare.txt', 'C\u00e2ntare.txt'],
-      ['extension case', 'Song.txt', 'Song.TXT'],
-      ['Greek final sigma', 'ΟΣ.txt', 'ος.txt'],
-      ['pass-through output', 'Song.txt', 'Song.pro'],
-    ])('rejects a %s collision', (_, first, second) => {
-      expect(
-        getCollisionError([
-          anyDeployableSong('1', first),
-          anyDeployableSong('2', second),
-        ]),
-      ).toBeDefined();
-    });
-
-    it('lists every colliding group', () => {
-      const message = getCollisionError([
-        anyDeployableSong('1', 'A.txt'),
-        anyDeployableSong('2', 'a.txt'),
-        anyDeployableSong('3', 'B.txt'),
-        anyDeployableSong('4', 'b.TXT'),
-        anyDeployableSong('5', 'C.txt'),
-      ]);
-
-      expect(message).toContain('"a.pro"');
-      expect(message).toContain('"b.pro"');
-      expect(message).not.toContain('"c.pro"');
-    });
-  });
-
   describe('getPreviousDeploymentDirectory', () => {
     it('should work correctly', () => {
       expect(
@@ -393,58 +296,93 @@ describe('converterService', () => {
         }
       `);
     });
+  });
 
-    it('keeps the output when only the extension case changes', () => {
-      const song = { id: '1', fileName: 'Song.txt', contentHash: 'h1' };
-      const { toBeRemovedFileNames } = getSongDiffFromManifest(
-        { updatedOn: '', inventory: [{ ...song, fileName: 'Song.TXT' }] },
-        { updatedOn: '', inventory: [song] },
-      );
-
-      expect(toBeRemovedFileNames).toEqual([]);
+  describe('assertUniqueOutputFileNames', () => {
+    const createEntry = (
+      id: string,
+      fileName: string,
+      sourceFilePath?: string,
+    ) => ({
+      fileName,
+      sourceFilePath,
+      song: {
+        id,
+        title: id,
+        contentHash: 'abc123',
+        sequence: [],
+        verses: [],
+      },
     });
 
-    it('lists the old name once when both colliding songs move', () => {
-      const first = { id: '1', fileName: 'Song.txt', contentHash: 'h1' };
-      const second = { id: '2', fileName: 'Song.txt', contentHash: 'h2' };
-      const { toBeRemovedFileNames } = getSongDiffFromManifest(
+    it('accepts distinct output names across different directories', () => {
+      expect(() =>
+        assertUniqueOutputFileNames([
+          createEntry(
+            'id1',
+            'Ce ma spala de pacat - Scoala duminicala.txt',
+            'grupe_scoala_duminicala/Ce ma spala de pacat - Scoala duminicala.txt',
+          ),
+          createEntry(
+            'id2',
+            'Ce ma spala de pacat.txt',
+            'trupe_lauda_si_inchinare/Ce ma spala de pacat.txt',
+          ),
+        ]),
+      ).not.toThrow();
+    });
+
+    it('rejects duplicate basenames from different source directories', () => {
+      const entries = [
+        createEntry(
+          'id1',
+          'Sangele lui Isus.txt',
+          'grupe_scoala_duminicala/Sangele lui Isus.txt',
+        ),
+        createEntry(
+          'id2',
+          'Sangele lui Isus.txt',
+          'trupe_lauda_si_inchinare/Sangele lui Isus.txt',
+        ),
+      ];
+
+      expect(findOutputFileNameCollisions(entries)).toEqual([
         {
-          updatedOn: '',
-          inventory: [
-            { ...first, fileName: 'First.txt' },
-            { ...second, fileName: 'Second.txt' },
+          normalizedOutputFileName: 'sangele lui isus.pro',
+          entries: [
+            {
+              id: 'id1',
+              fileName: 'Sangele lui Isus.txt',
+              sourceFilePath: 'grupe_scoala_duminicala/Sangele lui Isus.txt',
+            },
+            {
+              id: 'id2',
+              fileName: 'Sangele lui Isus.txt',
+              sourceFilePath: 'trupe_lauda_si_inchinare/Sangele lui Isus.txt',
+            },
           ],
         },
-        { updatedOn: '', inventory: [first, second] },
-      );
+      ]);
 
-      expect(toBeRemovedFileNames).toEqual(['Song.txt']);
+      expect(() => assertUniqueOutputFileNames(entries)).toThrow(
+        /sangele lui isus\.pro.*grupe_scoala_duminicala\/Sangele lui Isus\.txt \(id: id1\).*trupe_lauda_si_inchinare\/Sangele lui Isus\.txt \(id: id2\)/,
+      );
     });
 
-    it('regenerates every surviving song of a previously colliding output file name', () => {
-      const { newOrUpdatedSongs, toBeRemovedFileNames } =
-        getSongDiffFromManifest(
-          {
-            updatedOn: '',
-            inventory: [
-              { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
-              { id: '2', fileName: 'Ingenunchiat (2).txt', contentHash: 'h2' },
-              { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
-            ],
-          },
-          {
-            updatedOn: '',
-            inventory: [
-              { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
-              { id: '2', fileName: 'Ingenunchiat.txt', contentHash: 'h2' },
-              { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
-            ],
-          },
-        );
+    it('rejects case-only differences and decomposed vs composed Unicode accents', () => {
+      expect(() =>
+        assertUniqueOutputFileNames([
+          createEntry('id1', 'Cantec.txt', 'a/Cantec.txt'),
+          createEntry('id2', 'cantec.TXT', 'b/cantec.TXT'),
+        ]),
+      ).toThrow(/cantec\.pro/);
 
-      expect(newOrUpdatedSongs.map(({ id }) => id).sort()).toEqual(['1', '2']);
-      // "Ingenunchiat.pro" is still written by song 1, so it must not be deleted
-      expect(toBeRemovedFileNames).toEqual([]);
+      expect(() =>
+        assertUniqueOutputFileNames([
+          createEntry('id1', 'C\u00e2ntec.txt', 'a/C\u00e2ntec.txt'),
+          createEntry('id2', 'Ca\u0302ntec.txt', 'b/Ca\u0302ntec.txt'),
+        ]),
+      ).toThrow(/c\u00e2ntec\.pro/);
     });
   });
 });

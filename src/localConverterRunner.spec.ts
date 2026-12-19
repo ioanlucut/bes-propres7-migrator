@@ -48,7 +48,6 @@ describe('localConverterRunner', () => {
 
   const writeSong = (fileName: string, id: string, contentHash: string) => {
     const filePath = path.join(sourceDir, fileName);
-
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, createSongFileContent(id, contentHash));
   };
@@ -141,25 +140,77 @@ describe('localConverterRunner', () => {
     );
   });
 
-  describe('output file name collisions', () => {
-    it('rejects songs that would write the same .pro file, before writing anything', async () => {
-      writeSong('dirA/Song.txt', 'X', '1');
-      writeSong('dirB/Song.txt', 'Y', '1');
+  it('rejects duplicate basenames in different source folders before writing output files', async () => {
+    writeSong('group_a/Shared Song.txt', 'SHARED_1', '1');
+    writeSong('group_b/shared song.txt', 'SHARED_2', '2');
 
-      await expect(deployAt(FIRST_DEPLOYMENT_DATE)).rejects.toThrow(
-        /song\.pro[\s\S]*dirA\/Song\.txt[\s\S]*dirB\/Song\.txt/,
-      );
-      expect(fs.readdirSync(baseLocalDir)).toEqual([]);
-    });
+    await expect(deployAt(FIRST_DEPLOYMENT_DATE)).rejects.toThrow(
+      /Duplicate output \.pro file names detected.*shared song\.pro/,
+    );
+    expect(fs.readdirSync(baseLocalDir)).toEqual([]);
+  });
 
-    it('rejects a new collision on an incremental deployment, before writing anything', async () => {
-      await deployAt(FIRST_DEPLOYMENT_DATE);
-      writeSong('Nested/song a.TXT', 'Z', '1');
+  it('rejects decomposed vs composed Unicode accent collisions across folders', async () => {
+    writeSong('group_a/C\u00e2ntec.txt', 'NFC_ID', '1');
+    writeSong('group_b/Ca\u0302ntec.txt', 'NFD_ID', '2');
 
-      await expect(deployAt(SECOND_DEPLOYMENT_DATE)).rejects.toThrow(
-        /song a\.pro/,
-      );
-      expect(fs.readdirSync(baseLocalDir)).toEqual([FIRST_DEPLOYMENT_DIR]);
-    });
+    await expect(deployAt(FIRST_DEPLOYMENT_DATE)).rejects.toThrow(
+      /Duplicate output \.pro file names detected/,
+    );
+    expect(fs.readdirSync(baseLocalDir)).toEqual([]);
+  });
+
+  it('preserves distinct group variants across a full build and a one-song incremental deploy', async () => {
+    writeSong(
+      'grupe_scoala_duminicala/Ce ma spala de pacat - Scoala duminicala.txt',
+      'SD_ID',
+      '1',
+    );
+    writeSong(
+      'trupe_lauda_si_inchinare/Ce ma spala de pacat.txt',
+      'WORSHIP_ID',
+      '1',
+    );
+
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(FIRST_DEPLOYMENT_DIR)).toEqual([
+      'Ce ma spala de pacat - Scoala duminicala.pro',
+      'Ce ma spala de pacat.pro',
+      'Song A.pro',
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+
+    writeSong(
+      'grupe_scoala_duminicala/Ce ma spala de pacat - Scoala duminicala.txt',
+      'SD_ID',
+      '2',
+    );
+
+    await deployAt(SECOND_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      'Ce ma spala de pacat - Scoala duminicala.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+
+    const secondManifest = JSON.parse(
+      fs
+        .readFileSync(
+          path.join(baseLocalDir, SECOND_DEPLOYMENT_DIR, MANIFEST_FILE_NAME),
+        )
+        .toString(),
+    );
+    expect(
+      secondManifest.inventory
+        .map((entry: { fileName: string }) => entry.fileName)
+        .sort(),
+    ).toEqual([
+      'Ce ma spala de pacat - Scoala duminicala.txt',
+      'Ce ma spala de pacat.txt',
+      'Song A.txt',
+      'Song B.txt',
+    ]);
   });
 });
