@@ -8,7 +8,7 @@ SYNC_SCRIPT="$SCRIPT_DIR/sync-via-gdrive.sh"
 BES_WRAPPER="$SCRIPT_DIR/../bes/bes_run_sync_every_minute.sh"
 PYTHON="${PYTHON_BIN:-python3}"
 
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sync-via-gdrive-test.XXXXXX")
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sync-via-gdrive-test.XXXXXX") || exit 1
 HOLDER_PID=
 cleanup() {
     if [ -n "$HOLDER_PID" ]; then
@@ -74,14 +74,18 @@ deploy() {
     mkdir -p "$SOURCE/$1"
     printf '%s' "$3" > "$SOURCE/$1/$2"
     if [ -n "$4" ]; then
-        "$PYTHON" - "$SOURCE/$1/manifest.json" "$2" "$4" << 'EOF'
+        add_manifest_entry "$1" "$2" "$4"
+    fi
+}
+
+add_manifest_entry() {
+    "$PYTHON" - "$SOURCE/$1/manifest.json" "$2" "$3" << 'EOF'
 import json, os, re, sys
 path, file_name, song_id = sys.argv[1:]
 data = json.load(open(path)) if os.path.exists(path) else {'inventory': []}
 data['inventory'].append({'id': song_id, 'fileName': re.sub(r'\.pro$', '.txt', file_name), 'contentHash': 'x'})
 json.dump(data, open(path, 'w'))
 EOF
-    fi
 }
 
 count_files() {
@@ -244,7 +248,8 @@ check "refuses a state folder inside the out folder" state_inside_out_fails
 overlap_fails() {
     mkdir -p "$1" "$2"
     printf 'drive' > "$1/keep.pro"
-    local log="$1.log"
+    local log="$CASE_DIR/overlap.log"
+    : > "$log"
     ! "$SYNC_SCRIPT" -s "$1" -o "$2" --state-dir "$3" -l "$log" 2> /dev/null &&
         grep -q "must not overlap" "$log" && test ! -e "$3" && test "$(cat "$1/keep.pro")" = "drive"
 }
@@ -259,6 +264,11 @@ mkdir -p "$CASE_DIR/o4/source/pending"
 ln -s "$CASE_DIR/o4/source" "$CASE_DIR/o4/alias"
 check "refuses an out folder reached through a symlink to the source folder" \
     overlap_fails "$CASE_DIR/o4/source" "$CASE_DIR/o4/alias/pending" "$CASE_DIR/o4/state"
+
+mkdir -p "$CASE_DIR/o8/source/sub" "$CASE_DIR/o8/work"
+ln -s "$CASE_DIR/o8/source/sub" "$CASE_DIR/o8/work/link"
+check "resolves symlinks before .. when checking overlap" \
+    overlap_fails "$CASE_DIR/o8/source" "$CASE_DIR/o8/work/link/.." "$CASE_DIR/o8/state"
 
 ack_overlap_fails() {
     mkdir -p "$CASE_DIR/o5/pending/source"
@@ -278,10 +288,27 @@ if [ -e "$CASE_DIR/CASE-PROBE" ]; then
 fi
 
 broken_python_fails() {
+    local before=$(file_fingerprint "$LOG")
     PYTHON_BIN="$CASE_DIR/no-python3" "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" 2> "$CASE_DIR/stderr.txt"
-    [ $? -eq 1 ] && grep -q "Error: no working python3" "$CASE_DIR/stderr.txt" && log_has "Error: no working python3"
+    [ $? -eq 1 ] && grep -q "Error: no working python3" "$CASE_DIR/stderr.txt" &&
+        test "$(file_fingerprint "$LOG")" = "$before"
 }
-check "fails and logs to stderr and the log file when python3 is missing" broken_python_fails
+check "reports missing python3 only to stderr" broken_python_fails
+
+unsafe_log_fails() {
+    local before=$(file_fingerprint "$1")
+    sync_with_db -l "$1"
+    [ $? -eq 1 ] && grep -q -- '--log-file' "$CASE_DIR/stderr.txt" && test "$(file_fingerprint "$1")" = "$before"
+}
+db_create "$DB"
+mkdir -p "$STATE"
+touch "$SOURCE/drive" "$OUT/song" "$STATE/file"
+ln -s "$SOURCE/drive" "$CASE_DIR/log-link"
+check "never appends a log to Drive" unsafe_log_fails "$SOURCE/drive"
+check "never appends a log through a symlink to Drive" unsafe_log_fails "$CASE_DIR/log-link"
+check "never appends a log to pending" unsafe_log_fails "$OUT/song"
+check "never appends a log to state" unsafe_log_fails "$STATE/file"
+check "never appends a log to the workspace database" unsafe_log_fails "$DB"
 
 printf '#!/bin/bash\nexit 1\n' > "$CASE_DIR/shim-python3"
 chmod +x "$CASE_DIR/shim-python3"
@@ -307,12 +334,12 @@ check "stages every song into the pending folder" test "$(count_files "$OUT")" -
 check "keeps the newest deployment's version of a song" test "$(cat "$OUT/Shared song.pro")" = "newer"
 check "leaves every .pro file in Google Drive" test "$(count_files "$SOURCE")" -eq 4
 check "leaves manifest.json in its deployment folder" test -f "$SOURCE/$D2/manifest.json"
-check "keeps a recoverable archive copy" test "$(cat "$DEFAULT_STATE/staged/$D2/Shared song.pro")" = "newer"
+check "keeps a recoverable archive copy" test "$(cat "$DEFAULT_STATE/staged/$D2/"*/'Shared song.pro')" = "newer"
 check "puts the default state folder next to the pending folder" test -f "$DEFAULT_STATE/state.json"
 check "keeps only .pro files in the pending folder" test "$(find "$OUT" -mindepth 1 | wc -l | tr -d ' ')" -eq 3
 check "writes the run to the log file" test "$(count_log_lines "Script started")" -eq 1
 check "stages only the newest revision of each song" test "$(count_log_lines "^Staged ")" -eq 3
-check "never stages the older revision" test ! -e "$DEFAULT_STATE/staged/$D1/Shared song.pro"
+check "never stages the older revision" test "$(count_files "$DEFAULT_STATE/staged/$D1" 'Shared song.pro')" -eq 0
 
 STATE_BEFORE=$(file_fingerprint "$DEFAULT_STATE/state.json")
 "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" > /dev/null
@@ -334,6 +361,63 @@ sleep 1
 deploy "$D1" "Song.pro" "second, rewritten by Google Drive"
 sync_run
 check "stages a song rewritten in the same deployment folder" test "$(cat "$OUT/Song.pro")" = "second, rewritten by Google Drive"
+
+new_case preserved-mtime
+deploy "$D1" "Song.pro" "first"
+sync_run
+printf 'other' > "$CASE_DIR/replacement"
+touch -r "$SOURCE/$D1/Song.pro" "$CASE_DIR/replacement"
+mv "$CASE_DIR/replacement" "$SOURCE/$D1/Song.pro"
+sync_run
+check "detects replacement with the same size and mtime" test "$(cat "$OUT/Song.pro")" = "other"
+
+new_case failed-rewrite
+deploy "$D1" "Song.pro" "original"
+sync_run
+rm "$OUT/Song.pro"
+mkdir "$OUT/Song.pro"
+deploy "$D1" "Song.pro" "unpublished"
+check "fails to publish the same-deployment rewrite" test "$(exit_code_of sync_run)" -eq 1
+rmdir "$OUT/Song.pro"
+rm "$SOURCE/$D1/Song.pro"
+sync_run
+check "restores the original archive after a failed rewrite" test "$(cat "$OUT/Song.pro")" = "original"
+
+new_case long-name
+LONG_NAME=$(printf '%0250d.pro' 1)
+deploy "$D1" "$LONG_NAME" "content"
+sync_run
+check "stages a song close to the file name length limit" test -f "$OUT/$LONG_NAME"
+
+new_case deletion-only
+deploy "$D1" "Song.pro" "content" "X"
+deploy "$D1" "Unlisted.pro" "other"
+sync_run
+mkdir "$SOURCE/$D2"
+printf '{"inventory":[]}' > "$SOURCE/$D2/manifest.json"
+sync_run
+check "retires a song missing from a deletion-only deployment" test "$(state_field_by_key id:X status)" = retired
+check "clears deleted pending songs with and without IDs" test "$(count_files "$OUT")" -eq 0
+printf '{' > "$SOURCE/$D2/manifest.json"
+deploy "$D1" "Late.pro" "also deleted" "Y"
+sync_run
+check "keeps the last valid empty inventory when Drive returns partial JSON" test "$(count_files "$OUT")" -eq 0
+printf '{"inventory":[]}' > "$SOURCE/$D2/manifest.json"
+mkdir "$CASE_DIR/fresh"
+check "syncs a fresh Mac after a deletion" sync_run -o "$CASE_DIR/fresh" --state-dir "$CASE_DIR/fresh-state"
+check "never resurrects deleted songs on a fresh Mac" test "$(count_files "$CASE_DIR/fresh")" -eq 0
+
+new_case cached-manifest
+deploy "$D1" "Song.pro" "old" "X"
+sync_run
+printf '{' > "$SOURCE/$D1/manifest.json"
+deploy "$D1" "Song.pro" "rewritten"
+sync_run
+check "reuses the cached song ID during a manifest read failure" test "$(cat "$OUT/Song.pro")" = "rewritten"
+mkdir "$SOURCE/$D2"
+printf '{"inventory":[{}]}' > "$SOURCE/$D2/manifest.json"
+sync_run
+check "does not treat a malformed inventory as a deletion" test -f "$OUT/Song.pro"
 
 # --- 3. Robustness and safety ------------------------------------------------------------------------------------------
 
@@ -403,6 +487,7 @@ check "restores only the new owner's file" test "$(cat "$OUT/Song.pro")" = "song
 
 new_case late-manifest
 deploy "$D2" "New.pro" "new name" "X"
+add_manifest_entry "$D2" "Old.pro" "Y"
 sync_run
 deploy "$D1" "Old.pro" "old name"
 sync_run
@@ -430,6 +515,7 @@ new_case unrelated-unmanifested-song
 deploy "$D1" "Old.pro" "song X, old name" "X"
 deploy "$D2" "Old.pro" "another song without a manifest"
 deploy "$D3" "New.pro" "song X, new name" "X"
+add_manifest_entry "$D3" "Old.pro" "Y"
 sync_run
 rm -rf "$SOURCE/$D2"
 sync_run
@@ -480,6 +566,7 @@ stat = os.stat(source)
 sha256 = hashlib.sha256(open(source, "rb").read()).hexdigest()
 data["songs"]["id:B"] = dict(data["songs"]["id:A"], song_key="id:B", song_id="B", deployment=deployment,
                              sha256=sha256, source_size=stat.st_size, source_mtime_ns=stat.st_mtime_ns)
+data["songs"]["id:B"].pop("archive_relpath", None)
 data["scan_cache"]["%s/Song.pro" % deployment] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                                                   "sha256": sha256}
 json.dump(data, open(path, "w"))
@@ -502,6 +589,27 @@ rm "$OUT/Song.pro"
 sync_run
 check "restores a deleted pending file from the archive" test "$(cat "$OUT/Song.pro")" = "content"
 check "logs the restore" log_has "Restored Song.pro"
+
+new_case wrong-out
+deploy "$D1" "Song.pro" "content"
+sync_run
+mkdir "$CASE_DIR/other"
+STATE_BEFORE=$(file_fingerprint "$STATE/state.json")
+check "rejects a state folder bound to another pending folder" test "$(exit_code_of sync_run -o "$CASE_DIR/other")" -eq 1
+check "does not restore into the wrong folder" test ! -e "$CASE_DIR/other/Song.pro"
+check "does not change state on a pending folder mismatch" test "$(file_fingerprint "$STATE/state.json")" = "$STATE_BEFORE"
+ln -s "$OUT" "$CASE_DIR/alias"
+check "accepts the same pending folder via a symlink" sync_run -o "$CASE_DIR/alias"
+
+new_case changed-ack
+deploy "$D1" "Song.pro" "content"
+sync_run
+printf 'unrelated' > "$OUT/Song.pro"
+sync_run --ack Song
+check "acknowledgement leaves unrelated bytes untouched" test "$(cat "$OUT/Song.pro")" = unrelated
+check "warns about the changed pending file on acknowledgement" log_has "Warning: keeping Song.pro"
+sync_run
+check "reconciliation leaves unrelated bytes untouched" test "$(cat "$OUT/Song.pro")" = unrelated
 
 new_case lock
 deploy "$D1" "Song.pro" "content"
@@ -554,17 +662,23 @@ for index in range(2000):
     open("%s/Song %04d.pro" % (sys.argv[1], index), "w").write("content %d" % index)
 ' "$SOURCE/$D1"
 sync_run
-# Unreadable sources make any hashing fail, so a clean second run proves the scan only used stat()
-chmod 000 "$SOURCE/$D1"/*.pro
+# chmod changes ctime, so intercept reads without changing the source fingerprint.
 START_SECONDS=$(date +%s)
-sync_run
+"$PYTHON" - "$SCRIPT_DIR/sync-via-gdrive.py" -s "$SOURCE" -o "$OUT" --state-dir "$STATE" -l "$LOG" << 'EOF'
+import builtins, runpy, sys
+original_open = open
+def reject_song_read(path, *args, **kwargs):
+    if str(path).endswith('.pro'):
+        raise AssertionError(path)
+    return original_open(path, *args, **kwargs)
+builtins.open = reject_song_read
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name='__main__')
+EOF
 PERF_EXIT=$?
 ELAPSED_SECONDS=$(($(date +%s) - START_SECONDS))
-chmod 644 "$SOURCE/$D1"/*.pro
 check "stages 2,000 songs" test "$(count_files "$OUT")" -eq 2000
-if [ "$IS_ROOT" = false ]; then
-    check "re-scans 2,000 unchanged songs without reading them" test "$PERF_EXIT" -eq 0
-fi
+check "re-scans 2,000 unchanged songs without reading them" test "$PERF_EXIT" -eq 0
 check "re-scans 2,000 unchanged songs in under 5 seconds (${ELAPSED_SECONDS}s)" test "$ELAPSED_SECONDS" -lt 5
 
 # --- 4. ProPresenter 22 workspace verification -------------------------------------------------------------------------
@@ -582,7 +696,7 @@ db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
 sync_with_db
 check "removes a song from the pending folder once imported" test ! -e "$OUT/Song.pro"
 check "logs the workspace timestamp of the verified song" log_has "Verified: Song.pro (workspace_updated_at_ms="
-check "keeps the archive copy of a verified song" test -e "$STATE/staged/$D1/Song.pro"
+check "keeps the archive copy of a verified song" test -e "$STATE/staged/$D1/$(state_field Song.pro sha256)/Song.pro"
 check "records the song as verified" test "$(state_field Song.pro status)" = "verified"
 sync_with_db
 check "does not stage a verified song again" test "$(count_log_lines "^Staged ")" -eq 1
@@ -594,9 +708,19 @@ db_create "$DB"
 sync_with_db
 db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
 sync_with_db
-cp "$STATE/staged/$D1/Song.pro" "$OUT/Song.pro"
+cp "$SOURCE/$D1/Song.pro" "$OUT/Song.pro"
 sync_with_db
 check "removes a leftover pending file of a verified song" test ! -e "$OUT/Song.pro"
+
+new_case changed-verification
+deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+sync_with_db
+printf 'unrelated' > "$OUT/Song.pro"
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+check "verification leaves unrelated bytes untouched" test "$(cat "$OUT/Song.pro")" = unrelated
+check "warns about the changed pending file on verification" log_has "Warning: keeping Song.pro"
 
 new_case unchanged-row
 deploy "$D1" "Song.pro" "content"
@@ -642,6 +766,19 @@ db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE-live" 2000
 db_put "$LIKE_DB" "$LIBRARY/Song (live) 100X_[x]-1" 2000
 check "ignores titles that only look like numbered copies" test "$(verify_only "$LIKE_DB" "$DUP_TITLE" 1000)" -eq 0
 
+new_case numbered-titles
+deploy "$D1" "Song.pro" "original" "X"
+add_manifest_entry "$D1" "Song-2.pro" "Z"
+deploy "$D2" "Song-1.pro" "numbered"
+db_create "$DB"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+db_put "$DB" "$LIBRARY/Song-1" "$(now_ms)"
+db_put "$DB" "$LIBRARY/Song-2" "$(now_ms)"
+sync_with_db
+check "ignores numbered titles in the inventory when checking for copies" test "$(state_field Song.pro last_status)" = VERIFIED
+check "verifies both imported songs" test "$(count_files "$OUT")" -eq 0
+
 new_case ambiguous
 deploy "$D1" "Song.pro" "revision A"
 db_create "$DB"
@@ -671,6 +808,39 @@ check "logs the takeover as AMBIGUOUS" log_has "Warning: AMBIGUOUS Song.pro"
 "$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack B > /dev/null
 check "clears the song once acknowledged" test ! -e "$OUT/Song.pro"
 
+new_case rename-and-transfer
+deploy "$D1" "Zulu.pro" "old" "X"
+db_create "$DB"
+sync_with_db
+deploy "$D2" "Alpha.pro" "renamed" "X"
+deploy "$D3" "Zulu.pro" "new" "Y"
+add_manifest_entry "$D3" "Alpha.pro" "X"
+sync_with_db
+db_put "$DB" "$LIBRARY/Zulu" "$(now_ms)"
+sync_with_db
+check "remembers the unverified title after its owner moves in the same run" test "$(state_field_by_key id:Y last_status)" = AMBIGUOUS
+check "keeps the new owner's revision pending" test -f "$OUT/Zulu.pro"
+
+new_case revision-ack
+deploy "$D1" "Song.pro" "A"
+db_create "$DB"
+sync_with_db
+deploy "$D2" "Song.pro" "B"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+OLD_HASH=$(state_field Song.pro sha256)
+check "logs the exact ambiguous revision to acknowledge" log_has "--ack Song.pro --sha256 ${OLD_HASH:0:12} --deployment $D2"
+deploy "$D3" "Song.pro" "C"
+sync_with_db
+NEW_HASH=$(state_field Song.pro sha256)
+check "refuses an acknowledgement for an old digest" test "$(exit_code_of sync_run --ack Song --sha256 "$OLD_HASH")" -eq 1
+check "explains why the acknowledgement is stale" log_has "newer revision"
+check "refuses an acknowledgement for an old deployment" test "$(exit_code_of sync_run --ack Song --deployment "$D2")" -eq 1
+check "keeps the newer revision pending" test "$(cat "$OUT/Song.pro")" = C
+check "accepts the matching digest prefix and deployment" sync_run --ack Song --sha256 "${NEW_HASH:0:12}" --deployment "$D3"
+check "clears only the acknowledged revision" test ! -e "$OUT/Song.pro"
+
 new_case same-run-revisions
 deploy "$D1" "Song.pro" "revision A"
 deploy "$D2" "Song.pro" "revision B"
@@ -679,7 +849,7 @@ sync_with_db
 db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
 sync_with_db
 check "verifies a song when its older revisions were never pending" test ! -e "$OUT/Song.pro"
-check "never publishes the older revision of the same run" test ! -e "$STATE/staged/$D1/Song.pro"
+check "never publishes the older revision of the same run" test ! -e "$STATE/staged/$D1"
 check "never logs the older revision as staged" test "$(count_log_lines "^Staged Song.pro from $D1")" -eq 0
 
 new_case verify-cmd
@@ -690,6 +860,8 @@ db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
 printf '#!/bin/bash\necho "slides differ for $4"\nexit 3\n' > "$CASE_DIR/reject.sh"
 printf '#!/bin/bash\n[ -f "$1" ] && [ -f "$2" ] && [ "$4" = "Song" ]\n' > "$CASE_DIR/accept.sh"
 chmod +x "$CASE_DIR/reject.sh" "$CASE_DIR/accept.sh"
+check "rejects --verify-only with --verify-cmd" \
+    test "$(exit_code_of sync_with_db --verify-only --song Song --staged-at-ms 0 --verify-cmd "$CASE_DIR/reject.sh")" -eq 1
 sync_with_db --verify-cmd "$CASE_DIR/reject.sh"
 check "keeps a song pending when --verify-cmd rejects it" test -e "$OUT/Song.pro"
 check "logs the --verify-cmd reason" log_has "verify-cmd exited 3: slides differ for Song"

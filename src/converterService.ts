@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { groupBy, isEmpty, isEqual, sortBy } from 'lodash';
+import { groupBy, isEmpty, isEqual, sortBy, uniq } from 'lodash';
 import recursive from 'recursive-readdir';
 import { Presentation } from '../proto/presentation';
 import {
@@ -34,7 +34,8 @@ export const toProPresenterFileName = (fileName: string) =>
 
 // NFC + lowercase, the same key ProPresenter builds for `core_path_key`; the macOS sync engine uses the same rule.
 export const normalizeOutputFileNameKey = (fileName: string) =>
-  toProPresenterFileName(fileName).normalize('NFC').toLowerCase();
+  fileName.replace(TRAILING_TXT_EXTENSION, '').normalize('NFC').toLowerCase() +
+  PRO_EXTENSION;
 
 const getCollidingGroups = <T extends { fileName: string }>(entries: T[]) =>
   Object.entries(
@@ -131,9 +132,6 @@ export const getSongDiffFromManifest = (
   const previousManifestHashMap = transformManifestToHashMapForFasterRetrievals(
     previousManifest.inventory,
   );
-  const currentManifestHashMap = transformManifestToHashMapForFasterRetrievals(
-    newManifest.inventory,
-  );
 
   // A legacy manifest may hold songs that overwrote each other's .pro file; regenerate all of them
   const previouslyCollidingIds = new Set(
@@ -164,21 +162,22 @@ export const getSongDiffFromManifest = (
     newManifest.inventory,
     ({ fileName }) => normalizeOutputFileNameKey(fileName),
   );
-  const isStillWrittenByAnotherSong = (id: string, fileName: string) =>
-    (
-      currentWritersByOutputFileNameKey[normalizeOutputFileNameKey(fileName)] ??
-      []
-    ).some(({ id: writerId }) => writerId !== id);
+  const isStillWritten = ({ id, fileName }: SongManifest) => {
+    const writers =
+      currentWritersByOutputFileNameKey[normalizeOutputFileNameKey(fileName)];
+    return writers?.some(
+      (writer) =>
+        writer.id !== id ||
+        toProPresenterFileName(writer.fileName) ===
+          toProPresenterFileName(fileName),
+    );
+  };
 
-  const toBeRemovedFileNames = previousManifest.inventory
-    .filter(
-      ({ id, fileName }) =>
-        // File-name has changed
-        !isEqual(currentManifestHashMap[id]?.fileName, fileName) &&
-        // and no other surviving song still writes the same .pro file
-        !isStillWrittenByAnotherSong(id, fileName),
-    )
-    .map(({ id }) => previousManifestHashMap[id]?.fileName);
+  const toBeRemovedFileNames = uniq(
+    previousManifest.inventory
+      .filter((song) => !isStillWritten(song))
+      .map(({ fileName }) => fileName),
+  );
 
   return {
     newOrUpdatedSongs,

@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -100,7 +101,7 @@ class Log:
 
 def atomic_write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix='.' + path.name + '.')
+    handle, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix='.tmp-')
     try:
         with os.fdopen(handle, 'w', encoding='utf-8') as temp_file:
             json.dump(data, temp_file, ensure_ascii=False, indent=1, sort_keys=True)
@@ -115,7 +116,7 @@ def atomic_write_json(path, data):
 
 def atomic_copy(source, target):
     """Copies source to target through a hidden temporary file in the target folder."""
-    handle, temp_path = tempfile.mkstemp(dir=str(target.parent), prefix='.' + target.name + '.')
+    handle, temp_path = tempfile.mkstemp(dir=str(target.parent), prefix='.tmp-')
     os.close(handle)
     try:
         shutil.copyfile(str(source), temp_path)
@@ -124,6 +125,10 @@ def atomic_copy(source, target):
         if os.path.exists(temp_path):
             os.unlink(temp_path)
         raise
+
+
+def fingerprint(stat):
+    return {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'ctime_ns': stat.st_ctime_ns, 'ino': stat.st_ino}
 
 
 def stable_snapshot(source, temp_dir):
@@ -143,7 +148,7 @@ def stable_snapshot(source, temp_dir):
     except BaseException:
         os.unlink(temp_path)
         raise
-    if size == 0 or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if size == 0 or fingerprint(before) != fingerprint(after):
         os.unlink(temp_path)
         return None
     return pathlib.Path(temp_path), digest.hexdigest()
@@ -155,6 +160,16 @@ def sha256_of(path):
         for chunk in iter(lambda: reader.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def unlink_pending(pending, record, log):
+    if not pending.exists():
+        return False
+    if not pending.is_file() or sha256_of(pending) != record['sha256']:
+        log.warning('keeping %s: pending file does not match the staged SHA-256' % record['file_name'])
+        return False
+    pending.unlink()
+    return True
 
 
 # --- ProPresenter 22 workspace (read-only) -----------------------------------------------------------------------------
@@ -196,27 +211,30 @@ class Workspace:
     def find(self, library, stem):
         """Returns (exact_row, numbered_duplicate_rows); a row is (core_path_key, updated_at_ms, sha256_hex)."""
         expected_key = normalize_key(library) + '/' + normalize_key(stem)
-        exact = self.connection.execute(
-            'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams WHERE %s AND core_path_key = ?'
-            % self.PRESENTATION_FILTER,
-            (expected_key,),
-        ).fetchone()
-        # Every key that starts with "<expected>-" sorts in ["<expected>-", "<expected>."), so the index serves it.
-        candidates = self.connection.execute(
-            'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams '
-            'WHERE %s AND core_path_key >= ? AND core_path_key < ?' % self.PRESENTATION_FILTER,
-            (expected_key + '-', expected_key + '.'),
-        ).fetchall()
+        with self.connection:
+            self.connection.execute('BEGIN')
+            exact = self.connection.execute(
+                'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams '
+                'WHERE %s AND core_path_key = ?' % self.PRESENTATION_FILTER,
+                (expected_key,),
+            ).fetchone()
+            # Every key starting with "<expected>-" sorts in ["<expected>-", "<expected>."), so the index serves it.
+            candidates = self.connection.execute(
+                'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams '
+                'WHERE %s AND core_path_key >= ? AND core_path_key < ?' % self.PRESENTATION_FILTER,
+                (expected_key + '-', expected_key + '.'),
+            ).fetchall()
         duplicate_pattern = re.compile(re.escape(expected_key) + r'(?:-[0-9]+)+')
         duplicates = [row for row in candidates if duplicate_pattern.fullmatch(row[0])]
         return exact, duplicates
 
 
 def classify(workspace, library, stem, staged_at_ms, baseline_updated_at_ms=None, baseline_sha256=None,
-             supersedes_unverified=False):
+             supersedes_unverified=False, known_stems=()):
     """Returns (status, detail, workspace_updated_at_ms). VERIFIED means "no reason to keep it pending"."""
     exact, duplicates = workspace.find(library, stem)
-    fresh_duplicates = [row for row in duplicates if row[1] >= staged_at_ms]
+    fresh_duplicates = [row for row in duplicates
+                        if row[1] >= staged_at_ms and row[0].rsplit('/', 1)[-1] not in known_stems]
     if fresh_duplicates:
         return DUPLICATE, 'ProPresenter created %s; import again with Replace and delete the numbered copies' % (
             ', '.join('"%s"' % row[0] for row in fresh_duplicates)), None
@@ -230,7 +248,7 @@ def classify(workspace, library, stem, staged_at_ms, baseline_updated_at_ms=None
         return OUTDATED, 'workspace row unchanged since staging', updated_at_ms
     if supersedes_unverified:
         return AMBIGUOUS, ('this revision replaced an earlier revision that was never verified, so the workspace may '
-                           'hold the earlier one; check it in ProPresenter, then run with --ack'), updated_at_ms
+                           'hold the earlier one; check it in ProPresenter, then run:'), updated_at_ms
     return VERIFIED, '', updated_at_ms
 
 
@@ -238,7 +256,7 @@ def classify(workspace, library, stem, staged_at_ms, baseline_updated_at_ms=None
 
 
 class State:
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, out_dir):
         self.path = state_dir / 'state.json'
         self.staged_dir = state_dir / 'staged'
         self.temp_dir = self.staged_dir / '.tmp'
@@ -247,17 +265,23 @@ class State:
                 data = json.load(handle)
         else:
             data = {}
+        self.out_dir = str(out_dir.resolve())
+        if data.get('out_dir', self.out_dir) != self.out_dir:
+            raise SyncError('state belongs to a different out directory: %s' % data['out_dir'])
+        self.manifest_cache = data.get('manifest_cache', {})
         self.songs = data.get('songs', {})
         self.scan_cache = data.get('scan_cache', {})
         self.notices = set(data.get('notices', []))
         self.keys_by_stem = {}
         for key, record in self.songs.items():
             self.keys_by_stem.setdefault(record['normalized_stem'], set()).add(key)
-        self.saved = self.snapshot() if data else None
+        self.saved = self.snapshot() if 'out_dir' in data else None
 
     def serialize(self):
         return {
             'version': STATE_VERSION,
+            'out_dir': self.out_dir,
+            'manifest_cache': self.manifest_cache,
             'songs': self.songs,
             'scan_cache': self.scan_cache,
             'notices': sorted(self.notices),
@@ -276,6 +300,8 @@ class State:
         return json.loads(json.dumps(self.serialize()))
 
     def archive_path(self, record):
+        if 'archive_relpath' in record:
+            return self.staged_dir / record['archive_relpath']
         return self.staged_dir / record['deployment'] / record['file_name']
 
     def owners(self, normalized_stem, except_key):
@@ -307,19 +333,26 @@ class State:
 
 def read_manifest_ids(deployment_dir, log, state):
     manifest_path = deployment_dir / 'manifest.json'
-    if not manifest_path.is_file():
-        return {}
+    deployment = deployment_dir.name
     try:
         with open(str(manifest_path), encoding='utf-8') as handle:
-            inventory = json.load(handle).get('inventory', [])
-        return {
-            normalize_key(strip_extension(entry['fileName'], '.txt')): entry['id']
-            for entry in inventory if entry.get('id') and entry.get('fileName')
-        }
-    except (OSError, ValueError, AttributeError, TypeError) as error:
-        log_once(log, state, 'manifest:%s' % deployment_dir.name,
-                 'ignoring unreadable %s (%s); matching songs by file name' % (manifest_path, error))
-        return {}
+            inventory = json.load(handle)['inventory']
+        if not isinstance(inventory, list):
+            raise ValueError('expected an inventory list')
+        stems_by_id = {}
+        for entry in inventory:
+            song_id, file_name = entry['id'], entry['fileName']
+            if not isinstance(song_id, str) or not song_id or not isinstance(file_name, str) or not file_name:
+                raise ValueError('expected a song ID and file name')
+            stems_by_id[song_id] = normalize_key(strip_extension(file_name, '.txt'))
+        state.manifest_cache[deployment] = stems_by_id
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        fallback = 'using cached inventory' if deployment in state.manifest_cache else 'matching songs by file name'
+        log_once(log, state, 'manifest:%s' % deployment,
+                 'ignoring unreadable %s (%s); %s' % (manifest_path, error, fallback))
+    return state.manifest_cache.get(deployment)
 
 
 def log_once(log, state, key, message):
@@ -356,22 +389,32 @@ class Syncer:
         self.state = state
         self.workspace = workspace
         self.run_started_ms = now_ms()
+        self.latest_manifest_deployment = None
+        self.latest_manifest_ids = set()
+        self.latest_manifest_stems = set()
 
     def pending_path(self, record):
         return self.out_dir / record['file_name']
 
     def stage_all(self):
+        unverified_stems = {record['normalized_stem'] for record in self.state.songs.values()
+                            if self.is_unverified(record)}
         self.resolve_duplicate_owners()
         candidates, found = self.discover()
         winners = self.select_winners(candidates)
         staged = 0
         for deployment in sorted({candidate['deployment'] for candidate in winners}):
             for candidate in winners:
-                if candidate['deployment'] == deployment and self.stage_file(candidate):
+                if candidate['deployment'] == deployment and self.stage_file(candidate, unverified_stems):
                     staged += 1
             self.state.save()
         # After staging, so an ID first seen in this run is known
         self.retire_orphaned_name_records(candidates)
+        for record in self.state.songs.values():
+            if record['status'] == 'staged' and self.deleted_in_latest_manifest(record):
+                record.update({'status': 'retired', 'retired_at_ms': now_ms()})
+                self.remove_pending(record)
+                self.log.info('Retired %s: absent from %s' % (record['file_name'], self.latest_manifest_deployment))
         seen_cache_keys = {candidate['cache_key'] for candidate in candidates}
         for cache_key in set(self.state.scan_cache) - seen_cache_keys:
             del self.state.scan_cache[cache_key]
@@ -387,7 +430,13 @@ class Syncer:
         found = 0
         for deployment_dir in list_deployments(self.source_dir, self.log, self.state):
             deployment = deployment_dir.name
-            manifest_ids = None
+            stems_by_id = read_manifest_ids(deployment_dir, self.log, self.state)
+            manifest_ids = {}
+            if stems_by_id is not None:
+                manifest_ids = {stem: song_id for song_id, stem in stems_by_id.items()}
+                self.latest_manifest_deployment = deployment
+                self.latest_manifest_ids = set(stems_by_id)
+                self.latest_manifest_stems = set(manifest_ids)
             for file_name in sorted(os.listdir(str(deployment_dir))):
                 if not file_name.lower().endswith('.pro') or file_name.startswith('.'):
                     continue
@@ -401,8 +450,6 @@ class Syncer:
                     log_once(self.log, self.state, 'empty:%s' % cache_key,
                              'skipping empty %s from %s; retrying next run' % (file_name, deployment))
                     continue
-                if manifest_ids is None:
-                    manifest_ids = read_manifest_ids(deployment_dir, self.log, self.state)
                 normalized_stem = normalize_key(strip_extension(file_name, '.pro'))
                 song_id = manifest_ids.get(normalized_stem)
                 candidates.append({
@@ -417,6 +464,13 @@ class Syncer:
                 })
         return candidates, found
 
+    def deleted_in_latest_manifest(self, item):
+        if self.latest_manifest_deployment is None or item['deployment'] >= self.latest_manifest_deployment:
+            return False
+        if item.get('song_id'):
+            return item['song_id'] not in self.latest_manifest_ids
+        return item['normalized_stem'] not in self.latest_manifest_stems
+
     def retire_orphaned_name_records(self, candidates):
         """Drops a song first seen without a manifest once a manifest shows it is an older name of a known song."""
         for candidate in candidates:
@@ -429,9 +483,7 @@ class Syncer:
             if orphan['deployment'] != candidate['deployment'] or orphan['deployment'] > id_record['deployment']:
                 continue
             self.state.remove(name_key)
-            pending = self.pending_path(orphan)
-            if pending.exists() and not self.state.owns_file_name(orphan['file_name']):
-                pending.unlink()
+            self.remove_pending(orphan)
             self.log.info('Retired %s from %s: it is an older name of %s' % (
                 orphan['file_name'], orphan['deployment'], id_record['file_name']))
 
@@ -443,7 +495,8 @@ class Syncer:
 
         by_song = {}
         for candidate in candidates:
-            by_song.setdefault(candidate['song_key'], []).append(candidate)
+            if not self.deleted_in_latest_manifest(candidate):
+                by_song.setdefault(candidate['song_key'], []).append(candidate)
         by_stem = {}
         for candidate in newest(by_song).values():
             by_stem.setdefault(candidate['normalized_stem'], []).append(candidate)
@@ -468,7 +521,7 @@ class Syncer:
         if cache_key in self.state.scan_cache:
             return
         stat = candidate['stat']
-        self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': None}
+        self.state.scan_cache[cache_key] = dict(fingerprint(stat), sha256=None)
         newest = self.newest_known_deployment(candidate)
         if newest is not None and candidate['deployment'] < newest:
             self.log.warning('skipping %s from %s: deployment %s is newer' % (
@@ -479,16 +532,16 @@ class Syncer:
         return record['status'] == 'staged' and (
             record['staged_at_ms'] < self.run_started_ms or bool(record.get('supersedes_unverified')))
 
-    def remove_pending(self, record, keep, except_keys):
+    def remove_pending(self, record, keep=None, except_keys=()):
         """Removes the pending file of a replaced record, unless it is `keep` (case-only rename) or still owned."""
         pending = self.pending_path(record)
         if not pending.exists():
             return
-        if keep.exists() and os.path.samefile(str(pending), str(keep)):
+        if keep is not None and keep.exists() and os.path.samefile(str(pending), str(keep)):
             return
         if self.state.owns_file_name(record['file_name'], except_keys):
             return
-        pending.unlink()
+        unlink_pending(pending, record, self.log)
 
     def resolve_duplicate_owners(self):
         """Repairs a state where several songs own one title: the newest keeps it, the others retire."""
@@ -536,7 +589,7 @@ class Syncer:
             adopted['file_name'], adopted['deployment'], candidate['song_id']))
         return song_key, adopted
 
-    def stage_file(self, candidate):
+    def stage_file(self, candidate, unverified_stems):
         deployment = candidate['deployment']
         source = candidate['source']
         file_name = candidate['file_name']
@@ -552,17 +605,16 @@ class Syncer:
         if record is not None:
             if deployment < record['deployment']:
                 if cached is None:
-                    self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
-                                                        'sha256': None}
+                    self.state.scan_cache[cache_key] = dict(fingerprint(stat), sha256=None)
                     self.log.warning('skipping %s from %s: deployment %s is newer' % (
                         file_name, deployment, record['deployment']))
                 return False
             if deployment == record['deployment'] and file_name == record['file_name']:
-                if cached and (cached['size'], cached['mtime_ns']) == (stat.st_size, stat.st_mtime_ns):
+                expected = dict(fingerprint(stat), sha256=record['sha256'])
+                if cached == expected:
                     return False
                 if sha256_of(source) == record['sha256']:
-                    self.state.scan_cache[cache_key] = {
-                        'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': record['sha256']}
+                    self.state.scan_cache[cache_key] = expected
                     return False
 
         # Another song owns this title, and so the pending file name: only a newer deployment may take it over.
@@ -570,8 +622,7 @@ class Syncer:
         newer_owners = [owner for _, owner in owners if owner['deployment'] >= deployment]
         if newer_owners:
             if cached is None:
-                self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
-                                                    'sha256': None}
+                self.state.scan_cache[cache_key] = dict(fingerprint(stat), sha256=None)
                 self.log.warning('skipping %s from %s: another song with this title is in deployment %s' % (
                     file_name, deployment, newer_owners[0]['deployment']))
             return False
@@ -582,7 +633,8 @@ class Syncer:
             return False
         temp_path, sha256 = snapshot
         try:
-            archive = self.state.staged_dir / deployment / file_name
+            archive_relpath = pathlib.Path(deployment) / sha256 / file_name
+            archive = self.state.staged_dir / archive_relpath
             archive.parent.mkdir(parents=True, exist_ok=True)
             os.replace(str(temp_path), str(archive))
         except BaseException:
@@ -600,7 +652,8 @@ class Syncer:
 
         # Only once the new file is published, let go of what it replaces
         replaced = [owner for _, owner in owners] + ([record] if record is not None else [])
-        supersedes_unverified = any(self.is_unverified(item) for item in replaced)
+        supersedes_unverified = (normalized_stem in unverified_stems
+                                 or any(self.is_unverified(item) for item in replaced))
         for _, owner in owners:
             owner.update({'status': 'retired', 'retired_at_ms': now_ms()})
             self.remove_pending(owner, target, except_keys=(song_key,))
@@ -617,6 +670,7 @@ class Syncer:
             'normalized_stem': normalized_stem,
             'deployment': deployment,
             'sha256': sha256,
+            'archive_relpath': str(archive_relpath),
             'source_size': stat.st_size,
             'source_mtime_ns': stat.st_mtime_ns,
             'status': 'staged',
@@ -628,7 +682,7 @@ class Syncer:
             'supersedes_unverified': supersedes_unverified,
             'last_status': None,
         })
-        self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': sha256}
+        self.state.scan_cache[cache_key] = dict(fingerprint(stat), sha256=sha256)
         self.log.info('Staged %s from %s to %s' % (file_name, deployment, self.out_dir))
         return True
 
@@ -656,12 +710,14 @@ class Syncer:
                     self.log.info('Restored %s to %s from %s' % (record['file_name'], self.out_dir, archive))
                 else:
                     self.log.warning('cannot restore %s: archive %s is missing' % (record['file_name'], archive))
-            elif (record['status'] == 'verified' and pending.exists()
-                  and normalize_key(record['file_name']) not in pending_names):
-                pending.unlink()
+            elif (record['status'] == 'verified' and normalize_key(record['file_name']) not in pending_names
+                  and unlink_pending(pending, record, self.log)):
                 self.log.info('Removed verified %s from %s' % (record['file_name'], self.out_dir))
 
     def verify_all(self):
+        known_stems = self.latest_manifest_stems | {
+            record['normalized_stem'] for record in self.state.songs.values() if record['status'] != 'retired'
+        }
         verified = []
         for record in sorted(self.state.songs.values(), key=lambda item: item['file_name']):
             if record['status'] != 'staged':
@@ -669,7 +725,7 @@ class Syncer:
             stem = strip_extension(record['file_name'], '.pro')
             status, detail, updated_at_ms = classify(
                 self.workspace, self.library, stem, record['staged_at_ms'], record.get('baseline_updated_at_ms'),
-                record.get('baseline_sha256'), record.get('supersedes_unverified', False))
+                record.get('baseline_sha256'), record.get('supersedes_unverified', False), known_stems)
             if status in (VERIFIED, AMBIGUOUS) and self.verify_cmd:
                 status, detail = self.run_verify_cmd(record, stem)
             if status == VERIFIED:
@@ -683,6 +739,12 @@ class Syncer:
                 verified.append(record)
             elif record.get('last_status') != status:
                 record['last_status'] = status
+                if status == AMBIGUOUS:
+                    command = [pathlib.Path(__file__).resolve().with_suffix('.sh'), '-o', self.state.out_dir,
+                               '--state-dir', self.state.path.parent.resolve(), '-l', pathlib.Path(self.log.path).resolve(),
+                               '--ack', record['file_name'], '--sha256', record['sha256'][:12],
+                               '--deployment', record['deployment']]
+                    detail += ' ' + ' '.join(shlex.quote(str(arg)) for arg in command)
                 message = '%s %s: %s' % (status, record['file_name'], detail)
                 if status in (DUPLICATE, AMBIGUOUS, REJECTED):
                     self.log.warning(message)
@@ -691,9 +753,7 @@ class Syncer:
         # Save before unlinking: after a crash in between, reconcile() removes the leftover pending files.
         self.state.save()
         for record in verified:
-            pending = self.pending_path(record)
-            if pending.exists():
-                pending.unlink()
+            unlink_pending(self.pending_path(record), record, self.log)
             self.log.info('Verified: %s (workspace_updated_at_ms=%d)' % (record['file_name'],
                                                                         record['workspace_updated_at_ms']))
 
@@ -711,7 +771,7 @@ class Syncer:
         return REJECTED, '--verify-cmd exited %d%s' % (result.returncode, (': ' + output) if output else '')
 
 
-def acknowledge(state, out_dir, log, song):
+def acknowledge(state, out_dir, log, song, sha256, deployment):
     wanted_stem = normalize_key(strip_extension(song, '.pro'))
     matches = [record for record in state.songs.values() if record['status'] == 'staged' and (
         record.get('song_id') == song or record['normalized_stem'] == wanted_stem)]
@@ -721,12 +781,13 @@ def acknowledge(state, out_dir, log, song):
         raise SyncError('"%s" matches several pending songs: %s' % (
             song, ', '.join(record['file_name'] for record in matches)))
     record = matches[0]
+    if ((sha256 is not None and (not sha256 or not record['sha256'].startswith(sha256.lower())))
+            or (deployment is not None and deployment != record['deployment'])):
+        raise SyncError('a newer revision was staged for %s; check it before acknowledging' % record['file_name'])
     record.update({'status': 'verified', 'verified_at_ms': now_ms(), 'supersedes_unverified': False,
                    'last_status': 'ACKNOWLEDGED'})
     state.save()
-    pending = out_dir / record['file_name']
-    if pending.exists():
-        pending.unlink()
+    unlink_pending(out_dir / record['file_name'], record, log)
     log.info('Acknowledged: %s' % record['file_name'])
 
 
@@ -759,11 +820,16 @@ def parse_args(argv):
     parser.add_argument('--library', default=DEFAULT_LIBRARY, help='ProPresenter library (default: %(default)s)')
     parser.add_argument('--verify-cmd', help='extra check: VERIFY_CMD <staged.pro> <db> <library> <title>; 0 = ok')
     parser.add_argument('--ack', metavar='SONG_OR_ID', help='mark a pending song as imported after checking it')
+    parser.add_argument('--sha256', help='with --ack: expected staged SHA-256 or prefix')
+    parser.add_argument('--deployment', help='with --ack: expected deployment timestamp')
     parser.add_argument('--verify-only', action='store_true',
                         help='check one song; exit 0 VERIFIED, 10 DUPLICATE, 11 OUTDATED, 12 MISSING, 1 error')
     parser.add_argument('--song', help='with --verify-only: the song title (file name without .pro)')
     parser.add_argument('--staged-at-ms', type=int, help='with --verify-only: when the song was staged')
-    return parser, parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.ack and (args.sha256 is not None or args.deployment is not None):
+        parser.error('--sha256 and --deployment require --ack')
+    return parser, args
 
 
 def default_state_dir(out_dir):
@@ -772,7 +838,7 @@ def default_state_dir(out_dir):
 
 def nearest_existing(path):
     """Returns (nearest existing ancestor, names of the missing folders below it) of a path."""
-    current = os.path.abspath(str(path))
+    current = os.path.realpath(str(path))
     missing = []
     while not os.path.exists(current):
         parent = os.path.dirname(current)
@@ -803,6 +869,16 @@ def is_inside(path, folder):
         normalize_key(name) for name in folder_missing]
 
 
+def validate_log_file(args):
+    if not args.log_file:
+        return
+    log_file = pathlib.Path(args.log_file)
+    protected = (args.source_dir, args.out_dir, args.state_dir, args.workspace_db, args.workspaces_root)
+    for path in protected:
+        if path and (is_inside(log_file, path) or is_inside(log_file.parent, path)):
+            raise SyncError('--log-file must be outside %s' % path)
+
+
 def check_writable_dir(path, label):
     if not path.is_dir():
         raise SyncError('%s does not exist: %s' % (label, path))
@@ -811,6 +887,8 @@ def check_writable_dir(path, label):
 
 
 def run_verify_only(args, log):
+    if args.verify_cmd is not None:
+        raise SyncError('--verify-only cannot be combined with --verify-cmd')
     if not args.song or args.staged_at_ms is None:
         raise SyncError('--verify-only needs --song and --staged-at-ms')
     if not (args.workspace_db or args.workspaces_root):
@@ -827,7 +905,7 @@ def run_verify_only(args, log):
 
 def run_sync(args, log):
     out_dir = pathlib.Path(args.out_dir)
-    state_dir = pathlib.Path(args.state_dir) if args.state_dir else default_state_dir(out_dir)
+    state_dir = pathlib.Path(args.state_dir)
     folders = [('out directory', out_dir), ('state directory', state_dir)]
     if not args.ack:
         source_dir = pathlib.Path(args.source_dir)
@@ -857,9 +935,9 @@ def run_sync(args, log):
             log.info('Skipped: another sync run is active')
             return 0
 
-        state = State(state_dir)
+        state = State(state_dir, out_dir)
         if args.ack:
-            acknowledge(state, out_dir, log, args.ack)
+            acknowledge(state, out_dir, log, args.ack, args.sha256, args.deployment)
             return 0
 
         workspace = None
@@ -894,9 +972,7 @@ def run_sync(args, log):
 
 def main(argv):
     parser, args = parse_args(argv)
-    if args.verify_only:
-        log = Log(args.log_file)
-    else:
+    if not args.verify_only:
         missing = [flag for flag, value in (('--source-dir', args.source_dir), ('--out-dir', args.out_dir),
                                             ('--log-file', args.log_file)) if not value and not (
             args.ack and flag == '--source-dir')]
@@ -904,7 +980,14 @@ def main(argv):
             parser.print_usage(sys.stderr)
             sys.stderr.write('Error: %s must be provided.\n' % ', '.join(missing))
             return 1
-        log = Log(args.log_file)
+    if args.out_dir and not args.state_dir:
+        args.state_dir = default_state_dir(pathlib.Path(args.out_dir))
+    try:
+        validate_log_file(args)
+    except (SyncError, OSError) as error:
+        sys.stderr.write('Error: %s\n' % error)
+        return 1
+    log = Log(args.log_file)
     try:
         log.write('Script started at %s' % timestamp())
     except OSError as error:

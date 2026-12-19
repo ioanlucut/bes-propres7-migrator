@@ -50,12 +50,13 @@ A song stays in `pending/` while the log reports it as:
 | `OUTDATED`  | The presentation was not changed since the song was staged. Import it again with `Replace`.                                                                              |
 | `DUPLICATE` | ProPresenter created a numbered copy such as `<song>-1` or `<song>-1-1` instead of replacing. Delete the copies, then import again with `Replace`.                       |
 | `AMBIGUOUS` | A newer revision arrived before the older one was imported, so the workspace may hold the older one. Check the song in ProPresenter, then run the acknowledgement below. |
+| `REJECTED`  | `--verify-cmd` failed. Check the log for the reason, fix the problem, then run the sync again.                                                                           |
 
-To clear a song by hand after you checked it in ProPresenter, run (with the song title or its ID):
+After you check the song in ProPresenter, acknowledge it by title or ID. Copy the optional `--sha256` prefix and `--deployment` from the `AMBIGUOUS` log entry to avoid clearing a newer revision:
 
 ```bash
 ~/Documents/pp7/sync/sync-via-gdrive.sh -o ~/Documents/pp7/sync/pending --state-dir ~/Documents/pp7/sync/state \
-  -l ~/Documents/pp7/sync/log/manual.txt --ack "<song title>"
+  -l ~/Documents/pp7/sync/log/manual.txt --ack "<song title>" --sha256 "<prefix>" --deployment "<timestamp>"
 ```
 
 To check one song directly: `sync-via-gdrive.sh --verify-only --workspace-db <db> --song "<title>" --staged-at-ms 0`. It exits `0` for `VERIFIED`, `10` for `DUPLICATE`, `11` for `OUTDATED`, `12` for `MISSING`, and `1` on an error.
@@ -72,4 +73,4 @@ To check one song directly: `sync-via-gdrive.sh --verify-only --workspace-db <db
 
 - Runs never overlap: a run that starts while another holds `state/sync.lock` logs `Skipped: another sync run is active` and exits. The lock is released when its run ends or is killed.
 
-- Deletions are manual. When a song is removed or renamed upstream, the deployment's `songsToBeDeleted.json` lists the old `.txt` file names; delete the matching presentations from the library by hand. Automating this is deliberately left out, because a wrong match would remove a song from a live library.
+- The latest full `manifest.json` removes deleted songs from `pending/`, even if that deployment has no `.pro` files. Library deletions are manual. When a song is removed or renamed upstream, the deployment's `songsToBeDeleted.json` lists the old `.txt` file names; delete the matching presentations from the library by hand. Automating this is deliberately left out, because a wrong match would remove a song from a live library.

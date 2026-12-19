@@ -93,6 +93,7 @@ describe('converterService', () => {
       ['case only', 'Song.txt', 'song.txt'],
       ['NFC vs NFD', 'Ca\u0302ntare.txt', 'C\u00e2ntare.txt'],
       ['extension case', 'Song.txt', 'Song.TXT'],
+      ['Greek final sigma', 'ΟΣ.txt', 'ος.txt'],
     ])('rejects a %s collision', (_, first, second) => {
       expect(
         getCollisionError([
@@ -389,6 +390,33 @@ describe('converterService', () => {
           ],
         }
       `);
+    });
+
+    it('keeps the output when only the extension case changes', () => {
+      const song = { id: '1', fileName: 'Song.txt', contentHash: 'h1' };
+      const { toBeRemovedFileNames } = getSongDiffFromManifest(
+        { updatedOn: '', inventory: [{ ...song, fileName: 'Song.TXT' }] },
+        { updatedOn: '', inventory: [song] },
+      );
+
+      expect(toBeRemovedFileNames).toEqual([]);
+    });
+
+    it('lists the old name once when both colliding songs move', () => {
+      const first = { id: '1', fileName: 'Song.txt', contentHash: 'h1' };
+      const second = { id: '2', fileName: 'Song.txt', contentHash: 'h2' };
+      const { toBeRemovedFileNames } = getSongDiffFromManifest(
+        {
+          updatedOn: '',
+          inventory: [
+            { ...first, fileName: 'First.txt' },
+            { ...second, fileName: 'Second.txt' },
+          ],
+        },
+        { updatedOn: '', inventory: [first, second] },
+      );
+
+      expect(toBeRemovedFileNames).toEqual(['Song.txt']);
     });
 
     it('regenerates every surviving song of a previously colliding output file name', () => {
