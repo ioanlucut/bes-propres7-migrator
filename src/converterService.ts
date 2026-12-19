@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { groupBy, isEmpty, isEqual } from 'lodash';
+import { groupBy, isEmpty, isEqual, sortBy } from 'lodash';
 import recursive from 'recursive-readdir';
 import { Presentation } from '../proto/presentation';
 import {
@@ -51,7 +51,10 @@ export const assertNoOutputFileNameCollisions = (songs: DeployableSong[]) => {
   const details = collidingGroups
     .map(
       ([outputFileName, group]) =>
-        `"${outputFileName}" is written by: ${group
+        `"${outputFileName}" is written by: ${sortBy(group, [
+          'sourcePath',
+          'fileName',
+        ])
           .map(
             ({ song: { id }, fileName, sourcePath }) =>
               `{id: ${id}, fileName: "${fileName}"${
