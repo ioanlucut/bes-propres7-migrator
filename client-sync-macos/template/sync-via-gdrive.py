@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Stages ProPresenter .pro files from synced Google Drive deployment folders into a pending folder.
+
+The source (Google Drive) is never changed. Each run copies the newest version of every song into OUT_DIR, keeps an
+archive copy in STATE_DIR/staged/, and, when a ProPresenter 22 workspace database is configured, reads it (read-only)
+to remove a song from OUT_DIR once the operator has imported it into LIBRARY.
+
+Python 3 standard library only; runs on the macOS system Python (3.9).
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+DEFAULT_LIBRARY = 'Cantece (nu modifica manual)'
+DEPLOYMENT_FORMAT = '%Y-%m-%d-%H:%M:%S'
+WORKSPACE_DB_GLOB = '*/DocumentStore/workspace-v1.sqlite3'
+STATE_VERSION = 1
+VERIFY_CMD_TIMEOUT_SECONDS = 60
+
+VERIFIED = 'VERIFIED'
+DUPLICATE = 'DUPLICATE'
+OUTDATED = 'OUTDATED'
+MISSING = 'MISSING'
+AMBIGUOUS = 'AMBIGUOUS'
+REJECTED = 'REJECTED'
+EXIT_CODES = {VERIFIED: 0, DUPLICATE: 10, OUTDATED: 11, MISSING: 12, AMBIGUOUS: 13}
+
+
+class SyncError(Exception):
+    pass
+
+
+# --- Keys --------------------------------------------------------------------------------------------------------------
+
+
+def normalize_key(value):
+    """NFC + lowercase: the rule ProPresenter 22 uses for `core_path_key` and the converter uses for output names."""
+    return unicodedata.normalize('NFC', value).lower()
+
+
+def strip_extension(file_name, extension):
+    return re.sub(re.escape(extension) + '$', '', file_name, flags=re.IGNORECASE)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def timestamp():
+    return datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+
+
+# --- Log ---------------------------------------------------------------------------------------------------------------
+
+
+class Log:
+    def __init__(self, path):
+        self.path = path
+        self.errors = 0
+
+    def write(self, message):
+        if self.path is None:
+            return
+        with open(self.path, 'a', encoding='utf-8') as handle:
+            handle.write('%s\n' % message)
+
+    def info(self, message):
+        self.write('%s [%s]' % (message, timestamp()))
+
+    def warning(self, message):
+        self.info('Warning: %s' % message)
+
+    def error(self, message):
+        self.errors += 1
+        line = 'Error: %s [%s]' % (message, timestamp())
+        sys.stderr.write(line + '\n')
+        try:
+            self.write(line)
+        except OSError:
+            pass
+
+
+# --- Files -------------------------------------------------------------------------------------------------------------
+
+
+def atomic_write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix='.' + path.name + '.')
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8') as temp_file:
+            json.dump(data, temp_file, ensure_ascii=False, indent=1, sort_keys=True)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, str(path))
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
+
+
+def atomic_copy(source, target):
+    """Copies source to target through a hidden temporary file in the target folder."""
+    handle, temp_path = tempfile.mkstemp(dir=str(target.parent), prefix='.' + target.name + '.')
+    os.close(handle)
+    try:
+        shutil.copyfile(str(source), temp_path)
+        os.replace(temp_path, str(target))
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
+
+
+def stable_snapshot(source, temp_dir):
+    """Copies source into temp_dir while hashing it. Returns (temp_path, sha256), or None when the file changed."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    before = source.stat()
+    handle, temp_path = tempfile.mkstemp(dir=str(temp_dir), prefix='snapshot.')
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(str(source), 'rb') as reader, os.fdopen(handle, 'wb') as writer:
+            for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+                digest.update(chunk)
+                writer.write(chunk)
+                size += len(chunk)
+        after = source.stat()
+    except BaseException:
+        os.unlink(temp_path)
+        raise
+    if size == 0 or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        os.unlink(temp_path)
+        return None
+    return pathlib.Path(temp_path), digest.hexdigest()
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(str(path), 'rb') as reader:
+        for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# --- ProPresenter 22 workspace (read-only) -----------------------------------------------------------------------------
+
+
+def resolve_workspace_db(workspace_db, workspaces_root):
+    if workspace_db:
+        path = pathlib.Path(workspace_db)
+        if not path.is_file():
+            raise SyncError('workspace database not found: %s' % path)
+        return path
+    root = pathlib.Path(workspaces_root)
+    candidates = sorted(root.glob(WORKSPACE_DB_GLOB))
+    if not candidates:
+        raise SyncError('no ProPresenter workspace database (%s) found in %s' % (WORKSPACE_DB_GLOB, root))
+    if len(candidates) > 1:
+        raise SyncError(
+            'several ProPresenter workspace databases found; pin one with --workspace-db (PP7_WORKSPACE_DB): %s'
+            % ', '.join(str(candidate) for candidate in candidates)
+        )
+    return candidates[0]
+
+
+class Workspace:
+    """Reads `workspace_streams` of a ProPresenter 22 workspace. Never writes; never reads `presentation_search`."""
+
+    PRESENTATION_FILTER = "kind = 'Presentation' AND scope = 0 AND location_type = 1 AND availability = 0"
+
+    def __init__(self, db_path):
+        self.db_path = db_path
+        uri = db_path.resolve().as_uri() + '?mode=ro'
+        self.connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+        self.connection.execute('PRAGMA busy_timeout = 2000')
+        self.connection.execute('PRAGMA query_only = ON')
+
+    def close(self):
+        self.connection.close()
+
+    def find(self, library, stem):
+        """Returns (exact_row, numbered_duplicate_rows); a row is (core_path_key, updated_at_ms, sha256_hex)."""
+        expected_key = normalize_key(library) + '/' + normalize_key(stem)
+        exact = self.connection.execute(
+            'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams WHERE %s AND core_path_key = ?'
+            % self.PRESENTATION_FILTER,
+            (expected_key,),
+        ).fetchone()
+        # Every key that starts with "<expected>-" sorts in ["<expected>-", "<expected>."), so the index serves it.
+        candidates = self.connection.execute(
+            'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams '
+            'WHERE %s AND core_path_key >= ? AND core_path_key < ?' % self.PRESENTATION_FILTER,
+            (expected_key + '-', expected_key + '.'),
+        ).fetchall()
+        duplicate_pattern = re.compile(re.escape(expected_key) + r'(?:-[0-9]+)+')
+        duplicates = [row for row in candidates if duplicate_pattern.fullmatch(row[0])]
+        return exact, duplicates
+
+
+def classify(workspace, library, stem, staged_at_ms, baseline_updated_at_ms=None, baseline_sha256=None,
+             supersedes_unverified=False):
+    """Returns (status, detail, workspace_updated_at_ms). VERIFIED means "no reason to keep it pending"."""
+    exact, duplicates = workspace.find(library, stem)
+    fresh_duplicates = [row for row in duplicates if row[1] >= staged_at_ms]
+    if fresh_duplicates:
+        return DUPLICATE, 'ProPresenter created %s; import again with Replace and delete the numbered copies' % (
+            ', '.join('"%s"' % row[0] for row in fresh_duplicates)), None
+    if exact is None:
+        return MISSING, 'not in library "%s"' % library, None
+    _, updated_at_ms, sha256 = exact
+    if updated_at_ms < staged_at_ms:
+        return OUTDATED, 'workspace_updated_at_ms=%d is older than staged_at_ms=%d' % (
+            updated_at_ms, staged_at_ms), updated_at_ms
+    if baseline_sha256 and sha256 == baseline_sha256 and updated_at_ms == baseline_updated_at_ms:
+        return OUTDATED, 'workspace row unchanged since staging', updated_at_ms
+    if supersedes_unverified:
+        return AMBIGUOUS, ('this revision replaced an earlier revision that was never verified, so the workspace may '
+                           'hold the earlier one; check it in ProPresenter, then run with --ack'), updated_at_ms
+    return VERIFIED, '', updated_at_ms
+
+
+# --- State -------------------------------------------------------------------------------------------------------------
+
+
+class State:
+    def __init__(self, state_dir):
+        self.path = state_dir / 'state.json'
+        self.staged_dir = state_dir / 'staged'
+        self.temp_dir = self.staged_dir / '.tmp'
+        if self.path.exists():
+            with open(str(self.path), encoding='utf-8') as handle:
+                data = json.load(handle)
+        else:
+            data = {}
+        self.songs = data.get('songs', {})
+        self.scan_cache = data.get('scan_cache', {})
+        self.notices = set(data.get('notices', []))
+        self.keys_by_stem = {}
+        for key, record in self.songs.items():
+            self.keys_by_stem.setdefault(record['normalized_stem'], set()).add(key)
+
+    def save(self):
+        atomic_write_json(self.path, {
+            'version': STATE_VERSION,
+            'songs': self.songs,
+            'scan_cache': self.scan_cache,
+            'notices': sorted(self.notices),
+        })
+
+    def archive_path(self, record):
+        return self.staged_dir / record['deployment'] / record['file_name']
+
+    def find_record(self, song_key, normalized_stem):
+        if song_key in self.songs:
+            return song_key, self.songs[song_key]
+        # A song keyed by ID may adopt a record first seen without a manifest, never another song's ID record.
+        for key in sorted(self.keys_by_stem.get(normalized_stem, ())):
+            if song_key.startswith('name:') or key.startswith('name:'):
+                return key, self.songs[key]
+        return song_key, None
+
+    def put(self, song_key, record, previous_key=None):
+        for key in (previous_key, song_key):
+            previous = self.songs.pop(key, None) if key else None
+            if previous is not None:
+                self.keys_by_stem.get(previous['normalized_stem'], set()).discard(key)
+        self.songs[song_key] = record
+        self.keys_by_stem.setdefault(record['normalized_stem'], set()).add(song_key)
+
+
+# --- Sync --------------------------------------------------------------------------------------------------------------
+
+
+def read_manifest_ids(deployment_dir, log, state):
+    manifest_path = deployment_dir / 'manifest.json'
+    if not manifest_path.is_file():
+        return {}
+    try:
+        with open(str(manifest_path), encoding='utf-8') as handle:
+            inventory = json.load(handle).get('inventory', [])
+        return {
+            normalize_key(strip_extension(entry['fileName'], '.txt')): entry['id']
+            for entry in inventory if entry.get('id') and entry.get('fileName')
+        }
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        log_once(log, state, 'manifest:%s' % deployment_dir.name,
+                 'ignoring unreadable %s (%s); matching songs by file name' % (manifest_path, error))
+        return {}
+
+
+def log_once(log, state, key, message):
+    if key not in state.notices:
+        state.notices.add(key)
+        log.warning(message)
+
+
+def list_deployments(source_dir, log, state):
+    deployments = []
+    for entry in sorted(os.listdir(str(source_dir))):
+        path = source_dir / entry
+        if not path.is_dir() or entry.startswith('.'):
+            continue
+        try:
+            datetime.datetime.strptime(entry, DEPLOYMENT_FORMAT)
+        except ValueError:
+            log_once(log, state, 'folder:%s' % entry,
+                     'ignoring folder "%s": not a deployment folder (YYYY-MM-DD-HH:MM:SS)' % entry)
+            continue
+        deployments.append(path)
+    return deployments
+
+
+class Syncer:
+    def __init__(self, args, log, state, workspace):
+        self.source_dir = pathlib.Path(args.source_dir)
+        self.out_dir = pathlib.Path(args.out_dir)
+        self.library = args.library
+        self.verify_cmd = args.verify_cmd
+        self.log = log
+        self.state = state
+        self.workspace = workspace
+        self.run_started_ms = now_ms()
+
+    def pending_path(self, record):
+        return self.out_dir / record['file_name']
+
+    def stage_all(self):
+        found = 0
+        staged = 0
+        self.seen_cache_keys = set()
+        for deployment_dir in list_deployments(self.source_dir, self.log, self.state):
+            manifest_ids = None
+            for file_name in sorted(os.listdir(str(deployment_dir))):
+                if not file_name.lower().endswith('.pro') or file_name.startswith('.'):
+                    continue
+                source = deployment_dir / file_name
+                if not source.is_file():
+                    continue
+                found += 1
+                self.seen_cache_keys.add('%s/%s' % (deployment_dir.name, file_name))
+                if manifest_ids is None:
+                    manifest_ids = read_manifest_ids(deployment_dir, self.log, self.state)
+                if self.stage_file(deployment_dir.name, source, manifest_ids):
+                    staged += 1
+            self.state.save()
+        for cache_key in set(self.state.scan_cache) - self.seen_cache_keys:
+            del self.state.scan_cache[cache_key]
+        if found == 0:
+            self.log.info('No .pro files found in any folder.')
+        elif staged == 0:
+            self.log.info('No new or updated .pro files to stage.')
+
+    def stage_file(self, deployment, source, manifest_ids):
+        file_name = source.name
+        normalized_stem = normalize_key(strip_extension(file_name, '.pro'))
+        song_id = manifest_ids.get(normalized_stem)
+        song_key = 'id:%s' % song_id if song_id else 'name:%s' % normalized_stem
+        stat = source.stat()
+        cache_key = '%s/%s' % (deployment, file_name)
+        cached = self.state.scan_cache.get(cache_key)
+        if stat.st_size == 0:
+            log_once(self.log, self.state, 'empty:%s' % cache_key,
+                     'skipping empty %s from %s; retrying next run' % (file_name, deployment))
+            return False
+
+        found_key, record = self.state.find_record(song_key, normalized_stem)
+        if record is not None and found_key != song_key and song_key.startswith('id:'):
+            # The song was first seen without a manifest; key it by its ID from now on.
+            record = dict(record, song_key=song_key, song_id=song_id)
+            self.state.put(song_key, record, previous_key=found_key)
+        elif record is not None:
+            song_key = found_key
+
+        if record is not None:
+            if deployment < record['deployment']:
+                if cached is None:
+                    self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                                                        'sha256': None}
+                    self.log.warning('skipping %s from %s: deployment %s is newer' % (
+                        file_name, deployment, record['deployment']))
+                return False
+            if deployment == record['deployment'] and file_name == record['file_name']:
+                if cached and (cached['size'], cached['mtime_ns']) == (stat.st_size, stat.st_mtime_ns):
+                    return False
+                if sha256_of(source) == record['sha256']:
+                    self.state.scan_cache[cache_key] = {
+                        'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': record['sha256']}
+                    return False
+
+        snapshot = stable_snapshot(source, self.state.temp_dir)
+        if snapshot is None:
+            self.log.warning('%s from %s changed while copying; retrying next run' % (file_name, deployment))
+            return False
+        temp_path, sha256 = snapshot
+        try:
+            archive = self.state.staged_dir / deployment / file_name
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(str(temp_path), str(archive))
+        except BaseException:
+            if temp_path.exists():
+                temp_path.unlink()
+            raise
+
+        if record is not None and record['file_name'] != file_name:
+            previous_pending = self.pending_path(record)
+            if previous_pending.exists():
+                previous_pending.unlink()
+        atomic_copy(archive, self.out_dir / file_name)
+
+        baseline_updated_at_ms, baseline_sha256 = self.baseline(strip_extension(file_name, '.pro'))
+        supersedes_unverified = bool(record is not None and record['status'] == 'staged' and (
+            record['staged_at_ms'] < self.run_started_ms or record.get('supersedes_unverified')))
+        self.state.put(song_key, {
+            'song_key': song_key,
+            'song_id': song_id or (record or {}).get('song_id'),
+            'file_name': file_name,
+            'normalized_stem': normalized_stem,
+            'deployment': deployment,
+            'sha256': sha256,
+            'source_size': stat.st_size,
+            'source_mtime_ns': stat.st_mtime_ns,
+            'status': 'staged',
+            'staged_at_ms': now_ms(),
+            'verified_at_ms': None,
+            'workspace_updated_at_ms': None,
+            'baseline_updated_at_ms': baseline_updated_at_ms,
+            'baseline_sha256': baseline_sha256,
+            'supersedes_unverified': supersedes_unverified,
+            'last_status': None,
+        })
+        self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': sha256}
+        self.log.info('Staged %s from %s to %s' % (file_name, deployment, self.out_dir))
+        return True
+
+    def baseline(self, stem):
+        if self.workspace is None:
+            return None, None
+        try:
+            exact, _ = self.workspace.find(self.library, stem)
+        except sqlite3.Error as error:
+            self.log.warning('could not read the workspace baseline for %s (%s)' % (stem, error))
+            return None, None
+        if exact is None:
+            return None, None
+        return exact[1], exact[2]
+
+    def reconcile(self):
+        pending_names = {normalize_key(record['file_name'])
+                         for record in self.state.songs.values() if record['status'] == 'staged'}
+        for record in self.state.songs.values():
+            pending = self.pending_path(record)
+            if record['status'] == 'staged' and not pending.exists():
+                archive = self.state.archive_path(record)
+                if archive.exists():
+                    atomic_copy(archive, pending)
+                    self.log.info('Restored %s to %s from %s' % (record['file_name'], self.out_dir, archive))
+                else:
+                    self.log.warning('cannot restore %s: archive %s is missing' % (record['file_name'], archive))
+            elif (record['status'] == 'verified' and pending.exists()
+                  and normalize_key(record['file_name']) not in pending_names):
+                pending.unlink()
+                self.log.info('Removed verified %s from %s' % (record['file_name'], self.out_dir))
+
+    def verify_all(self):
+        verified = []
+        for record in sorted(self.state.songs.values(), key=lambda item: item['file_name']):
+            if record['status'] != 'staged':
+                continue
+            stem = strip_extension(record['file_name'], '.pro')
+            status, detail, updated_at_ms = classify(
+                self.workspace, self.library, stem, record['staged_at_ms'], record.get('baseline_updated_at_ms'),
+                record.get('baseline_sha256'), record.get('supersedes_unverified', False))
+            if status in (VERIFIED, AMBIGUOUS) and self.verify_cmd:
+                status, detail = self.run_verify_cmd(record, stem)
+            if status == VERIFIED:
+                record.update({
+                    'status': 'verified',
+                    'verified_at_ms': now_ms(),
+                    'workspace_updated_at_ms': updated_at_ms,
+                    'supersedes_unverified': False,
+                    'last_status': VERIFIED,
+                })
+                verified.append(record)
+            elif record.get('last_status') != status:
+                record['last_status'] = status
+                message = '%s %s: %s' % (status, record['file_name'], detail)
+                if status in (DUPLICATE, AMBIGUOUS, REJECTED):
+                    self.log.warning(message)
+                else:
+                    self.log.info('Pending: ' + message)
+        # Save before unlinking: after a crash in between, reconcile() removes the leftover pending files.
+        self.state.save()
+        for record in verified:
+            pending = self.pending_path(record)
+            if pending.exists():
+                pending.unlink()
+            self.log.info('Verified: %s (workspace_updated_at_ms=%d)' % (record['file_name'],
+                                                                        record['workspace_updated_at_ms']))
+
+    def run_verify_cmd(self, record, stem):
+        command = [self.verify_cmd, str(self.state.archive_path(record)), str(self.workspace.db_path), self.library,
+                   stem]
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=VERIFY_CMD_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return REJECTED, '--verify-cmd failed to run (%s)' % error
+        if result.returncode == 0:
+            return VERIFIED, ''
+        output = result.stdout.decode('utf-8', 'replace').strip()
+        return REJECTED, '--verify-cmd exited %d%s' % (result.returncode, (': ' + output) if output else '')
+
+
+def acknowledge(state, out_dir, log, song):
+    wanted_stem = normalize_key(strip_extension(song, '.pro'))
+    matches = [record for record in state.songs.values() if record['status'] == 'staged' and (
+        record.get('song_id') == song or record['normalized_stem'] == wanted_stem)]
+    if not matches:
+        raise SyncError('no pending song matches "%s"' % song)
+    if len(matches) > 1:
+        raise SyncError('"%s" matches several pending songs: %s' % (
+            song, ', '.join(record['file_name'] for record in matches)))
+    record = matches[0]
+    record.update({'status': 'verified', 'verified_at_ms': now_ms(), 'supersedes_unverified': False,
+                   'last_status': 'ACKNOWLEDGED'})
+    state.save()
+    pending = out_dir / record['file_name']
+    if pending.exists():
+        pending.unlink()
+    log.info('Acknowledged: %s' % record['file_name'])
+
+
+# --- CLI ---------------------------------------------------------------------------------------------------------------
+
+
+class UsageFormatter(argparse.HelpFormatter):
+    def add_usage(self, usage, actions, groups, prefix=None):
+        return super(UsageFormatter, self).add_usage(usage, actions, groups, 'Usage: ')
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        sys.stderr.write('Error: %s\n' % message)
+        sys.exit(1)
+
+
+def parse_args(argv):
+    parser = Parser(
+        prog='sync-via-gdrive.sh', formatter_class=UsageFormatter, allow_abbrev=False,
+        description='Stages .pro files from SOURCE_DIR deployment folders into OUT_DIR for a manual ProPresenter '
+                    'import, and clears them once the workspace database shows the import.')
+    parser.add_argument('-s', '--source-dir', help='synced Google Drive folder with YYYY-MM-DD-HH:MM:SS folders')
+    parser.add_argument('-o', '--out-dir', '--pending-dir', dest='out_dir', help='pending folder to import from')
+    parser.add_argument('-l', '--log-file', help='log file to append to')
+    parser.add_argument('--state-dir', help='state folder (default: OUT_DIR sibling "<name>-state")')
+    parser.add_argument('--workspace-db', help='ProPresenter 22 workspace-v1.sqlite3, opened read-only')
+    parser.add_argument('--workspaces-root', help='folder with exactly one */DocumentStore/workspace-v1.sqlite3')
+    parser.add_argument('--library', default=DEFAULT_LIBRARY, help='ProPresenter library (default: %(default)s)')
+    parser.add_argument('--verify-cmd', help='extra check: VERIFY_CMD <staged.pro> <db> <library> <title>; 0 = ok')
+    parser.add_argument('--ack', metavar='SONG_OR_ID', help='mark a pending song as imported after checking it')
+    parser.add_argument('--verify-only', action='store_true',
+                        help='check one song; exit 0 VERIFIED, 10 DUPLICATE, 11 OUTDATED, 12 MISSING, 1 error')
+    parser.add_argument('--song', help='with --verify-only: the song title (file name without .pro)')
+    parser.add_argument('--staged-at-ms', type=int, help='with --verify-only: when the song was staged')
+    return parser, parser.parse_args(argv)
+
+
+def default_state_dir(out_dir):
+    return out_dir.parent / ('%s-state' % out_dir.name)
+
+
+def is_inside(path, folder):
+    path, folder = os.path.realpath(str(path)), os.path.realpath(str(folder))
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def check_writable_dir(path, label):
+    if not path.is_dir():
+        raise SyncError('%s does not exist: %s' % (label, path))
+    if not os.access(str(path), os.W_OK | os.X_OK):
+        raise SyncError('%s is not writable: %s' % (label, path))
+
+
+def run_verify_only(args, log):
+    if not args.song or args.staged_at_ms is None:
+        raise SyncError('--verify-only needs --song and --staged-at-ms')
+    if not (args.workspace_db or args.workspaces_root):
+        raise SyncError('--verify-only needs --workspace-db or --workspaces-root')
+    workspace = Workspace(resolve_workspace_db(args.workspace_db, args.workspaces_root))
+    try:
+        status, detail, updated_at_ms = classify(workspace, args.library, args.song, args.staged_at_ms)
+    finally:
+        workspace.close()
+    suffix = ' (workspace_updated_at_ms=%d)' % updated_at_ms if updated_at_ms is not None else ''
+    print('%s%s%s' % (status, suffix, (': ' + detail) if detail else ''))
+    return EXIT_CODES[status]
+
+
+def run_sync(args, log):
+    out_dir = pathlib.Path(args.out_dir)
+    state_dir = pathlib.Path(args.state_dir) if args.state_dir else default_state_dir(out_dir)
+    if not args.ack:
+        source_dir = pathlib.Path(args.source_dir)
+        if not source_dir.is_dir() or not os.access(str(source_dir), os.R_OK | os.X_OK):
+            raise SyncError('source directory does not exist or is not readable: %s' % source_dir)
+    check_writable_dir(out_dir, 'out directory')
+    if is_inside(state_dir, out_dir):
+        raise SyncError('state directory must not be inside the out directory: %s' % state_dir)
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise SyncError('cannot create state directory %s (%s)' % (state_dir, error))
+    check_writable_dir(state_dir, 'state directory')
+
+    lock_handle = open(str(state_dir / 'sync.lock'), 'a')
+    try:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            log.info('Skipped: another sync run is active')
+            return 0
+
+        state = State(state_dir)
+        if args.ack:
+            acknowledge(state, out_dir, log, args.ack)
+            return 0
+
+        workspace = None
+        if args.workspace_db or args.workspaces_root:
+            try:
+                workspace = Workspace(resolve_workspace_db(args.workspace_db, args.workspaces_root))
+            except (SyncError, sqlite3.Error) as error:
+                log.error('workspace verification skipped: %s' % error)
+        syncer = Syncer(args, log, state, workspace)
+        try:
+            try:
+                syncer.stage_all()
+            except OSError as error:
+                state.save()
+                log.error('staging stopped: %s' % error)
+                return 1
+            syncer.reconcile()
+            state.save()
+            if workspace is not None:
+                try:
+                    syncer.verify_all()
+                except sqlite3.Error as error:
+                    state.save()
+                    log.error('workspace verification failed: %s' % error)
+        finally:
+            if workspace is not None:
+                workspace.close()
+        return 1 if log.errors else 0
+    finally:
+        lock_handle.close()
+
+
+def main(argv):
+    parser, args = parse_args(argv)
+    if args.verify_only:
+        log = Log(args.log_file)
+    else:
+        missing = [flag for flag, value in (('--source-dir', args.source_dir), ('--out-dir', args.out_dir),
+                                            ('--log-file', args.log_file)) if not value and not (
+            args.ack and flag == '--source-dir')]
+        if missing:
+            parser.print_usage(sys.stderr)
+            sys.stderr.write('Error: %s must be provided.\n' % ', '.join(missing))
+            return 1
+        log = Log(args.log_file)
+    try:
+        log.write('Script started at %s' % timestamp())
+    except OSError as error:
+        sys.stderr.write('Error: cannot append to the log file %s (%s)\n' % (args.log_file, error))
+        return 1
+    try:
+        return run_verify_only(args, log) if args.verify_only else run_sync(args, log)
+    except (SyncError, OSError, sqlite3.Error, ValueError) as error:
+        log.error(str(error))
+        return 1
+    finally:
+        try:
+            log.write('Script finished at %s' % timestamp())
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
