@@ -1,4 +1,6 @@
 import {
+  assertUniqueOutputFileNames,
+  findOutputFileNameCollisions,
   getPreviousDeploymentDirectory,
   getSongDiffFromManifest,
   transformManifestToHashMapForFasterRetrievals,
@@ -293,6 +295,94 @@ describe('converterService', () => {
           ],
         }
       `);
+    });
+  });
+
+  describe('assertUniqueOutputFileNames', () => {
+    const createEntry = (
+      id: string,
+      fileName: string,
+      sourceFilePath?: string,
+    ) => ({
+      fileName,
+      sourceFilePath,
+      song: {
+        id,
+        title: id,
+        contentHash: 'abc123',
+        sequence: [],
+        verses: [],
+      },
+    });
+
+    it('accepts distinct output names across different directories', () => {
+      expect(() =>
+        assertUniqueOutputFileNames([
+          createEntry(
+            'id1',
+            'Ce ma spala de pacat - Scoala duminicala.txt',
+            'grupe_scoala_duminicala/Ce ma spala de pacat - Scoala duminicala.txt',
+          ),
+          createEntry(
+            'id2',
+            'Ce ma spala de pacat.txt',
+            'trupe_lauda_si_inchinare/Ce ma spala de pacat.txt',
+          ),
+        ]),
+      ).not.toThrow();
+    });
+
+    it('rejects duplicate basenames from different source directories', () => {
+      const entries = [
+        createEntry(
+          'id1',
+          'Sangele lui Isus.txt',
+          'grupe_scoala_duminicala/Sangele lui Isus.txt',
+        ),
+        createEntry(
+          'id2',
+          'Sangele lui Isus.txt',
+          'trupe_lauda_si_inchinare/Sangele lui Isus.txt',
+        ),
+      ];
+
+      expect(findOutputFileNameCollisions(entries)).toEqual([
+        {
+          normalizedOutputFileName: 'sangele lui isus.pro',
+          entries: [
+            {
+              id: 'id1',
+              fileName: 'Sangele lui Isus.txt',
+              sourceFilePath: 'grupe_scoala_duminicala/Sangele lui Isus.txt',
+            },
+            {
+              id: 'id2',
+              fileName: 'Sangele lui Isus.txt',
+              sourceFilePath: 'trupe_lauda_si_inchinare/Sangele lui Isus.txt',
+            },
+          ],
+        },
+      ]);
+
+      expect(() => assertUniqueOutputFileNames(entries)).toThrow(
+        /sangele lui isus\.pro.*grupe_scoala_duminicala\/Sangele lui Isus\.txt \(id: id1\).*trupe_lauda_si_inchinare\/Sangele lui Isus\.txt \(id: id2\)/,
+      );
+    });
+
+    it('rejects case-only differences and decomposed vs composed Unicode accents', () => {
+      expect(() =>
+        assertUniqueOutputFileNames([
+          createEntry('id1', 'Cantec.txt', 'a/Cantec.txt'),
+          createEntry('id2', 'cantec.TXT', 'b/cantec.TXT'),
+        ]),
+      ).toThrow(/cantec\.pro/);
+
+      expect(() =>
+        assertUniqueOutputFileNames([
+          createEntry('id1', 'C\u00e2ntec.txt', 'a/C\u00e2ntec.txt'),
+          createEntry('id2', 'Ca\u0302ntec.txt', 'b/Ca\u0302ntec.txt'),
+        ]),
+      ).toThrow(/c\u00e2ntec\.pro/);
     });
   });
 });

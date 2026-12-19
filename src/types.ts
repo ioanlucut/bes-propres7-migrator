@@ -146,6 +146,7 @@ export type DeployableSong = {
   song: Song;
   fileName: string;
   fileAsText: string;
+  sourceFilePath?: string;
 };
 
 export type ConvertedFileStats = {
