@@ -278,15 +278,6 @@ class State:
     def archive_path(self, record):
         return self.staged_dir / record['deployment'] / record['file_name']
 
-    def find_record(self, song_key, normalized_stem):
-        if song_key in self.songs:
-            return song_key, self.songs[song_key]
-        # A song keyed by ID may adopt a record first seen without a manifest, never another song's ID record.
-        for key in sorted(self.keys_by_stem.get(normalized_stem, ())):
-            if self.songs[key]['status'] != 'retired' and (song_key.startswith('name:') or key.startswith('name:')):
-                return key, self.songs[key]
-        return song_key, None
-
     def owners(self, normalized_stem, except_key):
         """Records of other songs that still own the title (and so the pending file name)."""
         return [(key, self.songs[key]) for key in sorted(self.keys_by_stem.get(normalized_stem, ()))
@@ -297,10 +288,10 @@ class State:
         self.keys_by_stem.get(record['normalized_stem'], set()).discard(song_key)
         return record
 
-    def owns_file_name(self, file_name):
+    def owns_file_name(self, file_name, except_keys=()):
         wanted = normalize_key(file_name)
         return any(normalize_key(record['file_name']) == wanted
-                   for record in self.songs.values() if record['status'] != 'retired')
+                   for key, record in self.songs.items() if record['status'] != 'retired' and key not in except_keys)
 
     def put(self, song_key, record, previous_key=None):
         for key in (previous_key, song_key):
@@ -370,8 +361,8 @@ class Syncer:
         return self.out_dir / record['file_name']
 
     def stage_all(self):
+        self.resolve_duplicate_owners()
         candidates, found = self.discover()
-        self.retire_orphaned_name_records(candidates)
         winners = self.select_winners(candidates)
         staged = 0
         for deployment in sorted({candidate['deployment'] for candidate in winners}):
@@ -379,6 +370,8 @@ class Syncer:
                 if candidate['deployment'] == deployment and self.stage_file(candidate):
                     staged += 1
             self.state.save()
+        # After staging, so an ID first seen in this run is known
+        self.retire_orphaned_name_records(candidates)
         seen_cache_keys = {candidate['cache_key'] for candidate in candidates}
         for cache_key in set(self.state.scan_cache) - seen_cache_keys:
             del self.state.scan_cache[cache_key]
@@ -430,9 +423,10 @@ class Syncer:
             name_key = 'name:%s' % candidate['normalized_stem']
             id_record = self.state.songs.get(candidate['song_key'])
             orphan = self.state.songs.get(name_key)
-            if not candidate['song_id'] or id_record is None or orphan is None:
+            if not candidate['song_id'] or id_record is None or orphan is None or orphan['status'] == 'retired':
                 continue
-            if orphan['deployment'] > id_record['deployment']:
+            # Only the very file the manifest describes; another deployment's file may be another song
+            if orphan['deployment'] != candidate['deployment'] or orphan['deployment'] > id_record['deployment']:
                 continue
             self.state.remove(name_key)
             pending = self.pending_path(orphan)
@@ -461,8 +455,9 @@ class Syncer:
         return sorted(winners, key=lambda item: (item['deployment'], item['file_name']))
 
     def newest_known_deployment(self, candidate):
-        found_key, record = self.state.find_record(candidate['song_key'], candidate['normalized_stem'])
-        deployments = [owner['deployment'] for _, owner in self.state.owners(candidate['normalized_stem'], found_key)]
+        record = self.state.songs.get(candidate['song_key'])
+        deployments = [owner['deployment'] for _, owner in self.state.owners(candidate['normalized_stem'],
+                                                                             candidate['song_key'])]
         if record is not None:
             deployments.append(record['deployment'])
         return max(deployments) if deployments else None
@@ -479,6 +474,68 @@ class Syncer:
             self.log.warning('skipping %s from %s: deployment %s is newer' % (
                 candidate['file_name'], candidate['deployment'], newest))
 
+    def is_unverified(self, record):
+        """A record staged in an earlier run and not verified: the workspace may hold its revision."""
+        return record['status'] == 'staged' and (
+            record['staged_at_ms'] < self.run_started_ms or bool(record.get('supersedes_unverified')))
+
+    def remove_pending(self, record, keep, except_keys):
+        """Removes the pending file of a replaced record, unless it is `keep` (case-only rename) or still owned."""
+        pending = self.pending_path(record)
+        if not pending.exists():
+            return
+        if keep.exists() and os.path.samefile(str(pending), str(keep)):
+            return
+        if self.state.owns_file_name(record['file_name'], except_keys):
+            return
+        pending.unlink()
+
+    def resolve_duplicate_owners(self):
+        """Repairs a state where several songs own one title: the newest keeps it, the others retire."""
+        for keys in list(self.state.keys_by_stem.values()):
+            active = [(key, self.state.songs[key]) for key in sorted(keys)
+                      if self.state.songs[key]['status'] != 'retired']
+            if len(active) < 2:
+                continue
+            winner_key, winner = max(active, key=lambda item: (item[1]['deployment'], item[1]['staged_at_ms']))
+            losers = [(key, record) for key, record in active if key != winner_key]
+            pending = self.pending_path(winner)
+            if winner['status'] == 'staged':
+                archive = self.state.archive_path(winner)
+                if archive.exists() and (not pending.exists() or sha256_of(pending) != winner['sha256']):
+                    atomic_copy(archive, pending)
+                    self.log.info('Restored %s to %s from %s' % (winner['file_name'], self.out_dir, archive))
+                winner['supersedes_unverified'] = bool(winner.get('supersedes_unverified')) or any(
+                    self.is_unverified(loser) for _, loser in losers)
+            for loser_key, loser in losers:
+                loser.update({'status': 'retired', 'retired_at_ms': now_ms()})
+                self.remove_pending(loser, pending, except_keys=())
+                self.log.warning('%s from %s and %s from %s owned one title; kept the newer one' % (
+                    loser['file_name'], loser['deployment'], winner['file_name'], winner['deployment']))
+
+    def claim_record(self, candidate):
+        """Returns (song_key, record). A file staged before its manifest arrived becomes the manifest's song."""
+        song_key = candidate['song_key']
+        record = self.state.songs.get(song_key)
+        if not candidate['song_id']:
+            return song_key, record
+        name_key = 'name:%s' % candidate['normalized_stem']
+        orphan = self.state.songs.get(name_key)
+        if orphan is None or orphan['status'] == 'retired' or orphan['deployment'] != candidate['deployment']:
+            return song_key, record
+        if record is not None and record['deployment'] >= orphan['deployment']:
+            return song_key, record
+        adopted = dict(orphan, song_key=song_key, song_id=candidate['song_id'])
+        if record is not None and record['status'] != 'retired':
+            adopted['supersedes_unverified'] = bool(adopted.get('supersedes_unverified')) or self.is_unverified(
+                record)
+            if record['file_name'] != adopted['file_name']:
+                self.remove_pending(record, self.pending_path(adopted), except_keys=(song_key, name_key))
+        self.state.put(song_key, adopted, previous_key=name_key)
+        self.log.info('Matched %s from %s to song ID %s' % (
+            adopted['file_name'], adopted['deployment'], candidate['song_id']))
+        return song_key, adopted
+
     def stage_file(self, candidate):
         deployment = candidate['deployment']
         source = candidate['source']
@@ -490,13 +547,7 @@ class Syncer:
         cache_key = candidate['cache_key']
         cached = self.state.scan_cache.get(cache_key)
 
-        found_key, record = self.state.find_record(song_key, normalized_stem)
-        if record is not None and found_key != song_key and song_key.startswith('id:'):
-            # The song was first seen without a manifest; key it by its ID from now on.
-            record = dict(record, song_key=song_key, song_id=song_id)
-            self.state.put(song_key, record, previous_key=found_key)
-        elif record is not None:
-            song_key = found_key
+        song_key, record = self.claim_record(candidate)
 
         if record is not None:
             if deployment < record['deployment']:
@@ -539,21 +590,26 @@ class Syncer:
                 temp_path.unlink()
             raise
 
-        for owner_key, owner in owners:
+        target = self.out_dir / file_name
+        if record is not None and record['file_name'] != file_name:
+            previous = self.pending_path(record)
+            # A case-only rename on a case-insensitive disk: give the existing entry the new case first
+            if previous.exists() and target.exists() and os.path.samefile(str(previous), str(target)):
+                os.rename(str(previous), str(target))
+        atomic_copy(archive, target)
+
+        # Only once the new file is published, let go of what it replaces
+        replaced = [owner for _, owner in owners] + ([record] if record is not None else [])
+        supersedes_unverified = any(self.is_unverified(item) for item in replaced)
+        for _, owner in owners:
             owner.update({'status': 'retired', 'retired_at_ms': now_ms()})
-            if owner['file_name'] != file_name and self.pending_path(owner).exists():
-                self.pending_path(owner).unlink()
+            self.remove_pending(owner, target, except_keys=(song_key,))
             self.log.info('Retired %s from %s: %s from %s takes over its title' % (
                 owner['file_name'], owner['deployment'], file_name, deployment))
         if record is not None and record['file_name'] != file_name:
-            previous_pending = self.pending_path(record)
-            if previous_pending.exists():
-                previous_pending.unlink()
-        atomic_copy(archive, self.out_dir / file_name)
+            self.remove_pending(record, target, except_keys=(song_key,))
 
         baseline_updated_at_ms, baseline_sha256 = self.baseline(strip_extension(file_name, '.pro'))
-        supersedes_unverified = bool(record is not None and record['status'] == 'staged' and (
-            record['staged_at_ms'] < self.run_started_ms or record.get('supersedes_unverified')))
         self.state.put(song_key, {
             'song_key': song_key,
             'song_id': song_id or (record or {}).get('song_id'),
@@ -714,9 +770,37 @@ def default_state_dir(out_dir):
     return out_dir.parent / ('%s-state' % out_dir.name)
 
 
+def nearest_existing(path):
+    """Returns (nearest existing ancestor, names of the missing folders below it) of a path."""
+    current = os.path.abspath(str(path))
+    missing = []
+    while not os.path.exists(current):
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        missing.insert(0, os.path.basename(current))
+        current = parent
+    return current, missing
+
+
 def is_inside(path, folder):
-    path, folder = os.path.realpath(str(path)), os.path.realpath(str(folder))
-    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+    """True when path is folder or inside it, by file system identity: symlinks alias, and APFS ignores case."""
+    path_base, path_missing = nearest_existing(path)
+    folder_base, folder_missing = nearest_existing(folder)
+    if not folder_missing:
+        current = os.path.realpath(path_base)
+        while True:
+            if os.path.samefile(current, folder_base):
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+    # The folder does not exist yet, so path can only be inside it through the same missing names
+    if not os.path.samefile(path_base, folder_base):
+        return False
+    return [normalize_key(name) for name in path_missing[:len(folder_missing)]] == [
+        normalize_key(name) for name in folder_missing]
 
 
 def check_writable_dir(path, label):
@@ -749,7 +833,8 @@ def run_sync(args, log):
         source_dir = pathlib.Path(args.source_dir)
         if not source_dir.is_dir() or not os.access(str(source_dir), os.R_OK | os.X_OK):
             raise SyncError('source directory does not exist or is not readable: %s' % source_dir)
-        folders.insert(0, ('source directory', source_dir))
+    if args.source_dir:
+        folders.insert(0, ('source directory', pathlib.Path(args.source_dir)))
     # Checked before anything is created: overlapping folders would stage into, or delete from, Google Drive
     for index, (label, folder) in enumerate(folders):
         for other_label, other in folders[index + 1:]:

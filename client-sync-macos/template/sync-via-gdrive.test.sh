@@ -244,8 +244,9 @@ check "refuses a state folder inside the out folder" state_inside_out_fails
 overlap_fails() {
     mkdir -p "$1" "$2"
     printf 'drive' > "$1/keep.pro"
-    ! "$SYNC_SCRIPT" -s "$1" -o "$2" --state-dir "$3" -l "$LOG" 2> /dev/null &&
-        log_has "must not overlap" && test ! -e "$3" && test "$(cat "$1/keep.pro")" = "drive"
+    local log="$1.log"
+    ! "$SYNC_SCRIPT" -s "$1" -o "$2" --state-dir "$3" -l "$log" 2> /dev/null &&
+        grep -q "must not overlap" "$log" && test ! -e "$3" && test "$(cat "$1/keep.pro")" = "drive"
 }
 check "refuses an out folder inside the source folder" \
     overlap_fails "$CASE_DIR/o1/source" "$CASE_DIR/o1/source/pending" "$CASE_DIR/o1/state"
@@ -253,6 +254,28 @@ check "refuses a source folder inside the out folder" \
     overlap_fails "$CASE_DIR/o2/pending/source" "$CASE_DIR/o2/pending" "$CASE_DIR/o2/state"
 check "refuses a state folder inside the source folder" \
     overlap_fails "$CASE_DIR/o3/source" "$CASE_DIR/o3/pending" "$CASE_DIR/o3/source/state"
+
+mkdir -p "$CASE_DIR/o4/source/pending"
+ln -s "$CASE_DIR/o4/source" "$CASE_DIR/o4/alias"
+check "refuses an out folder reached through a symlink to the source folder" \
+    overlap_fails "$CASE_DIR/o4/source" "$CASE_DIR/o4/alias/pending" "$CASE_DIR/o4/state"
+
+ack_overlap_fails() {
+    mkdir -p "$CASE_DIR/o5/pending/source"
+    ! "$SYNC_SCRIPT" -s "$CASE_DIR/o5/pending/source" -o "$CASE_DIR/o5/pending" --state-dir "$CASE_DIR/o5/state" \
+        -l "$CASE_DIR/o5.log" --ack Song 2> /dev/null &&
+        grep -q "source directory and out directory must not overlap" "$CASE_DIR/o5.log"
+}
+check "refuses overlapping folders with --ack too" ack_overlap_fails
+
+# Case-variant aliases exist only on a case-insensitive disk, such as the default APFS volume of a Mac
+touch "$CASE_DIR/case-probe"
+if [ -e "$CASE_DIR/CASE-PROBE" ]; then
+    check "refuses an out folder inside the source folder written in another case" \
+        overlap_fails "$CASE_DIR/o6/source" "$CASE_DIR/o6/SOURCE/pending" "$CASE_DIR/o6/state"
+    check "refuses a new state folder inside the source folder written in another case" \
+        overlap_fails "$CASE_DIR/o7/source" "$CASE_DIR/o7/pending" "$CASE_DIR/o7/Source/state"
+fi
 
 broken_python_fails() {
     PYTHON_BIN="$CASE_DIR/no-python3" "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" 2> "$CASE_DIR/stderr.txt"
@@ -391,6 +414,79 @@ check "removes the stale pending file" test ! -e "$OUT/Old.pro"
 check "keeps the newer pending file" test "$(cat "$OUT/New.pro")" = "new name"
 sync_run
 check "never restores the retired pending file" test ! -e "$OUT/Old.pro"
+
+new_case late-manifest-with-newer-deployment
+deploy "$D1" "Old.pro" "old name"
+sync_run
+deploy "$D1" "Old.pro" "old name" "X"
+deploy "$D2" "New.pro" "new name" "X"
+sync_run
+check "retires the name record when its manifest and a newer revision arrive together" \
+    test "$(state_has_key name:old; echo $?)" -eq 1
+check "removes the stale pending file in the same run" test ! -e "$OUT/Old.pro"
+check "stages the newer revision" test "$(cat "$OUT/New.pro")" = "new name"
+
+new_case unrelated-unmanifested-song
+deploy "$D1" "Old.pro" "song X, old name" "X"
+deploy "$D2" "Old.pro" "another song without a manifest"
+deploy "$D3" "New.pro" "song X, new name" "X"
+sync_run
+rm -rf "$SOURCE/$D2"
+sync_run
+check "keeps another song's record when an older manifest names the same title" \
+    test "$(state_has_key name:old; echo $?)" -eq 0
+check "keeps another song's pending file" test "$(cat "$OUT/Old.pro")" = "another song without a manifest"
+
+new_case manifest-after-file
+deploy "$D1" "Song.pro" "song A" "A"
+sync_run
+deploy "$D2" "Song.pro" "song B, manifest late"
+sync_run
+deploy "$D2" "Song.pro" "song B, manifest late" "B"
+sync_run
+check "gives a file staged before its manifest to the manifest's song" \
+    test "$(state_field_by_key id:B deployment)" = "$D2"
+check "keeps the earlier song's history" test "$(state_field_by_key id:A deployment)" = "$D1"
+check "acknowledges the song by the ID from the late manifest" \
+    test "$(exit_code_of "$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack B)" -eq 0
+check "clears the acknowledged song" test ! -e "$OUT/Song.pro"
+
+new_case failed-takeover
+deploy "$D1" "Song.pro" "song A" "A"
+sync_run
+rm "$OUT/Song.pro"
+mkdir "$OUT/Song.pro"
+deploy "$D2" "Song.pro" "song B" "B"
+sync_run
+check "fails when the new owner of a title cannot be published" test "$(count_log_lines "Error: staging stopped")" -eq 1
+check "keeps the old owner staged when the takeover failed" test "$(state_field_by_key id:A status)" = "staged"
+check "does not record the unpublished song" test "$(state_has_key id:B; echo $?)" -eq 1
+rmdir "$OUT/Song.pro"
+sync_run
+check "takes over the title on retry" test "$(cat "$OUT/Song.pro")" = "song B"
+
+new_case duplicate-owners
+deploy "$D1" "Song.pro" "song A" "A"
+sync_run
+deploy "$D2" "Song.pro" "song B" "B"
+mkdir -p "$STATE/staged/$D2"
+cp "$SOURCE/$D2/Song.pro" "$STATE/staged/$D2/Song.pro"
+# A state written by an older engine: two active songs own one title, and pending/ holds the older one
+"$PYTHON" -c '
+import hashlib, json, os, sys
+path, source, deployment = sys.argv[1:]
+data = json.load(open(path))
+stat = os.stat(source)
+sha256 = hashlib.sha256(open(source, "rb").read()).hexdigest()
+data["songs"]["id:B"] = dict(data["songs"]["id:A"], song_key="id:B", song_id="B", deployment=deployment,
+                             sha256=sha256, source_size=stat.st_size, source_mtime_ns=stat.st_mtime_ns)
+data["scan_cache"]["%s/Song.pro" % deployment] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                                                  "sha256": sha256}
+json.dump(data, open(path, "w"))
+' "$STATE/state.json" "$SOURCE/$D2/Song.pro" "$D2"
+sync_run
+check "retires the older of two songs that own one title" test "$(state_field_by_key id:A status)" = "retired"
+check "puts the newer owner's file in the pending folder" test "$(cat "$OUT/Song.pro")" = "song B"
 
 new_case rename
 deploy "$D1" "Old name.pro" "v1" "SONG-ID"
@@ -561,6 +657,19 @@ check "removes an acknowledged song from the pending folder" test ! -e "$OUT/Son
 check "logs the acknowledgement" log_has "Acknowledged: Song.pro"
 check "fails to acknowledge an unknown song" \
     test "$(exit_code_of "$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack "Nope")" -eq 1
+
+new_case ambiguous-takeover
+deploy "$D1" "Song.pro" "song A" "A"
+db_create "$DB"
+sync_with_db
+deploy "$D2" "Song.pro" "song B" "B"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+check "keeps a song pending when it took the title of an unverified song" test "$(cat "$OUT/Song.pro")" = "song B"
+check "logs the takeover as AMBIGUOUS" log_has "Warning: AMBIGUOUS Song.pro"
+"$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack B > /dev/null
+check "clears the song once acknowledged" test ! -e "$OUT/Song.pro"
 
 new_case same-run-revisions
 deploy "$D1" "Song.pro" "revision A"
