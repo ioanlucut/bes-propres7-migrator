@@ -33,9 +33,14 @@ export const toProPresenterFileName = (fileName: string) =>
   fileName.replace(TRAILING_TXT_EXTENSION, PRO_EXTENSION);
 
 // NFC + lowercase, the same key ProPresenter builds for `core_path_key`; the macOS sync engine uses the same rule.
-export const normalizeOutputFileNameKey = (fileName: string) =>
-  fileName.replace(TRAILING_TXT_EXTENSION, '').normalize('NFC').toLowerCase() +
-  PRO_EXTENSION;
+export const normalizeOutputFileNameKey = (fileName: string) => {
+  const outputFileName = toProPresenterFileName(fileName);
+  if (!outputFileName.toLowerCase().endsWith(PRO_EXTENSION)) {
+    return outputFileName.normalize('NFC').toLowerCase();
+  }
+  const stem = outputFileName.slice(0, -PRO_EXTENSION.length);
+  return stem.normalize('NFC').toLowerCase() + PRO_EXTENSION;
+};
 
 const getCollidingGroups = <T extends { fileName: string }>(entries: T[]) =>
   Object.entries(

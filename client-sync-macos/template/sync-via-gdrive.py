@@ -162,11 +162,16 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def unlink_pending(pending, record, log):
+def warn_pending_conflict(pending, state, log):
+    log_once(log, state, 'pending:%s' % normalize_key(pending.name),
+             'keeping %s: pending file conflicts with the staged SHA-256' % pending.name)
+
+
+def unlink_pending(pending, record, state, log):
     if not pending.exists():
         return False
     if not pending.is_file() or sha256_of(pending) != record['sha256']:
-        log.warning('keeping %s: pending file does not match the staged SHA-256' % record['file_name'])
+        warn_pending_conflict(pending, state, log)
         return False
     pending.unlink()
     return True
@@ -268,20 +273,35 @@ class State:
         self.out_dir = str(out_dir.resolve())
         if data.get('out_dir', self.out_dir) != self.out_dir:
             raise SyncError('state belongs to a different out directory: %s' % data['out_dir'])
+        self.latest_manifest = data.get('latest_manifest')
         self.manifest_cache = data.get('manifest_cache', {})
+        if self.manifest_cache and 'latest_manifest' not in data:
+            # Older state cached every full inventory by ID, even for folders now missing from Drive.
+            newest = max(self.manifest_cache)
+            self.remember_manifest(newest, self.manifest_cache[newest])
+            for deployment, inventory in self.manifest_cache.items():
+                self.manifest_cache[deployment] = {stem: song_id for song_id, stem in inventory.items()}
+        self.unverified_stems = set(data.get('unverified_stems', []))
         self.songs = data.get('songs', {})
         self.scan_cache = data.get('scan_cache', {})
         self.notices = set(data.get('notices', []))
         self.keys_by_stem = {}
         for key, record in self.songs.items():
             self.keys_by_stem.setdefault(record['normalized_stem'], set()).add(key)
-        self.saved = self.snapshot() if 'out_dir' in data else None
+        self.saved = self.snapshot() if 'latest_manifest' in data else None
+
+    def remember_manifest(self, deployment, stems_by_id):
+        if not self.latest_manifest or deployment >= self.latest_manifest['deployment']:
+            self.latest_manifest = {'deployment': deployment, 'ids': sorted(stems_by_id),
+                                    'stems': sorted(set(stems_by_id.values()))}
 
     def serialize(self):
         return {
             'version': STATE_VERSION,
             'out_dir': self.out_dir,
+            'latest_manifest': self.latest_manifest,
             'manifest_cache': self.manifest_cache,
+            'unverified_stems': sorted(self.unverified_stems),
             'songs': self.songs,
             'scan_cache': self.scan_cache,
             'notices': sorted(self.notices),
@@ -345,14 +365,15 @@ def read_manifest_ids(deployment_dir, log, state):
             if not isinstance(song_id, str) or not song_id or not isinstance(file_name, str) or not file_name:
                 raise ValueError('expected a song ID and file name')
             stems_by_id[song_id] = normalize_key(strip_extension(file_name, '.txt'))
-        state.manifest_cache[deployment] = stems_by_id
+        state.remember_manifest(deployment, stems_by_id)
+        return {stem: song_id for song_id, stem in stems_by_id.items()}
     except FileNotFoundError:
         pass
     except (OSError, ValueError, KeyError, TypeError) as error:
         fallback = 'using cached inventory' if deployment in state.manifest_cache else 'matching songs by file name'
         log_once(log, state, 'manifest:%s' % deployment,
                  'ignoring unreadable %s (%s); %s' % (manifest_path, error, fallback))
-    return state.manifest_cache.get(deployment)
+    return state.manifest_cache.get(deployment, {})
 
 
 def log_once(log, state, key, message):
@@ -389,16 +410,15 @@ class Syncer:
         self.state = state
         self.workspace = workspace
         self.run_started_ms = now_ms()
-        self.latest_manifest_deployment = None
-        self.latest_manifest_ids = set()
-        self.latest_manifest_stems = set()
+        self.blocked_stems = set()
 
     def pending_path(self, record):
         return self.out_dir / record['file_name']
 
     def stage_all(self):
-        unverified_stems = {record['normalized_stem'] for record in self.state.songs.values()
-                            if self.is_unverified(record)}
+        unverified_stems = self.state.unverified_stems | {
+            record['normalized_stem'] for record in self.state.songs.values() if self.is_unverified(record)
+        }
         self.resolve_duplicate_owners()
         candidates, found = self.discover()
         winners = self.select_winners(candidates)
@@ -411,7 +431,9 @@ class Syncer:
         # After staging, so an ID first seen in this run is known
         self.retire_orphaned_name_records(candidates)
         for record in self.state.songs.values():
-            if record['status'] == 'staged' and self.deleted_in_latest_manifest(record):
+            if (record['status'] == 'staged' and record['normalized_stem'] not in self.blocked_stems
+                    and self.deleted_in_latest_manifest(record)):
+                self.state.unverified_stems.add(record['normalized_stem'])
                 record.update({'status': 'retired', 'retired_at_ms': now_ms()})
                 self.remove_pending(record)
                 self.log.info('Retired %s: absent from %s' % (record['file_name'], self.latest_manifest_deployment))
@@ -427,16 +449,11 @@ class Syncer:
     def discover(self):
         """Lists the non-empty .pro files of every deployment folder, oldest deployment first."""
         candidates = []
+        manifest_cache = {}
         found = 0
         for deployment_dir in list_deployments(self.source_dir, self.log, self.state):
             deployment = deployment_dir.name
-            stems_by_id = read_manifest_ids(deployment_dir, self.log, self.state)
-            manifest_ids = {}
-            if stems_by_id is not None:
-                manifest_ids = {stem: song_id for song_id, stem in stems_by_id.items()}
-                self.latest_manifest_deployment = deployment
-                self.latest_manifest_ids = set(stems_by_id)
-                self.latest_manifest_stems = set(manifest_ids)
+            manifest_ids = read_manifest_ids(deployment_dir, self.log, self.state)
             for file_name in sorted(os.listdir(str(deployment_dir))):
                 if not file_name.lower().endswith('.pro') or file_name.startswith('.'):
                     continue
@@ -444,14 +461,16 @@ class Syncer:
                 if not source.is_file():
                     continue
                 found += 1
+                normalized_stem = normalize_key(strip_extension(file_name, '.pro'))
+                song_id = manifest_ids.get(normalized_stem)
+                if song_id:
+                    manifest_cache.setdefault(deployment, {})[normalized_stem] = song_id
                 cache_key = '%s/%s' % (deployment, file_name)
                 stat = source.stat()
                 if stat.st_size == 0:
                     log_once(self.log, self.state, 'empty:%s' % cache_key,
                              'skipping empty %s from %s; retrying next run' % (file_name, deployment))
                     continue
-                normalized_stem = normalize_key(strip_extension(file_name, '.pro'))
-                song_id = manifest_ids.get(normalized_stem)
                 candidates.append({
                     'deployment': deployment,
                     'source': source,
@@ -462,6 +481,11 @@ class Syncer:
                     'stat': stat,
                     'cache_key': cache_key,
                 })
+        self.state.manifest_cache = manifest_cache
+        latest = self.state.latest_manifest or {}
+        self.latest_manifest_deployment = latest.get('deployment')
+        self.latest_manifest_ids = set(latest.get('ids', []))
+        self.latest_manifest_stems = set(latest.get('stems', []))
         return candidates, found
 
     def deleted_in_latest_manifest(self, item):
@@ -534,6 +558,8 @@ class Syncer:
 
     def remove_pending(self, record, keep=None, except_keys=()):
         """Removes the pending file of a replaced record, unless it is `keep` (case-only rename) or still owned."""
+        if self.is_unverified(record):
+            self.state.unverified_stems.add(record['normalized_stem'])
         pending = self.pending_path(record)
         if not pending.exists():
             return
@@ -541,7 +567,17 @@ class Syncer:
             return
         if self.state.owns_file_name(record['file_name'], except_keys):
             return
-        unlink_pending(pending, record, self.log)
+        unlink_pending(pending, record, self.state, self.log)
+
+    def can_publish(self, target, records):
+        if not target.exists():
+            return True
+        digest = sha256_of(target)
+        if any(record['sha256'] == digest for record in records):
+            return True
+        self.blocked_stems.add(normalize_key(strip_extension(target.name, '.pro')))
+        warn_pending_conflict(target, self.state, self.log)
+        return False
 
     def resolve_duplicate_owners(self):
         """Repairs a state where several songs own one title: the newest keeps it, the others retire."""
@@ -556,6 +592,8 @@ class Syncer:
             if winner['status'] == 'staged':
                 archive = self.state.archive_path(winner)
                 if archive.exists() and (not pending.exists() or sha256_of(pending) != winner['sha256']):
+                    if not self.can_publish(pending, (record for _, record in active)):
+                        continue
                     atomic_copy(archive, pending)
                     self.log.info('Restored %s to %s from %s' % (winner['file_name'], self.out_dir, archive))
                 winner['supersedes_unverified'] = bool(winner.get('supersedes_unverified')) or any(
@@ -643,6 +681,9 @@ class Syncer:
             raise
 
         target = self.out_dir / file_name
+        replaced = [owner for _, owner in owners] + ([record] if record is not None else [])
+        if not self.can_publish(target, replaced):
+            return False
         if record is not None and record['file_name'] != file_name:
             previous = self.pending_path(record)
             # A case-only rename on a case-insensitive disk: give the existing entry the new case first
@@ -651,7 +692,6 @@ class Syncer:
         atomic_copy(archive, target)
 
         # Only once the new file is published, let go of what it replaces
-        replaced = [owner for _, owner in owners] + ([record] if record is not None else [])
         supersedes_unverified = (normalized_stem in unverified_stems
                                  or any(self.is_unverified(item) for item in replaced))
         for _, owner in owners:
@@ -662,6 +702,7 @@ class Syncer:
         if record is not None and record['file_name'] != file_name:
             self.remove_pending(record, target, except_keys=(song_key,))
 
+        self.state.unverified_stems.discard(normalized_stem)
         baseline_updated_at_ms, baseline_sha256 = self.baseline(strip_extension(file_name, '.pro'))
         self.state.put(song_key, {
             'song_key': song_key,
@@ -711,7 +752,7 @@ class Syncer:
                 else:
                     self.log.warning('cannot restore %s: archive %s is missing' % (record['file_name'], archive))
             elif (record['status'] == 'verified' and normalize_key(record['file_name']) not in pending_names
-                  and unlink_pending(pending, record, self.log)):
+                  and unlink_pending(pending, record, self.state, self.log)):
                 self.log.info('Removed verified %s from %s' % (record['file_name'], self.out_dir))
 
     def verify_all(self):
@@ -720,7 +761,7 @@ class Syncer:
         }
         verified = []
         for record in sorted(self.state.songs.values(), key=lambda item: item['file_name']):
-            if record['status'] != 'staged':
+            if record['status'] != 'staged' or record['normalized_stem'] in self.blocked_stems:
                 continue
             stem = strip_extension(record['file_name'], '.pro')
             status, detail, updated_at_ms = classify(
@@ -753,7 +794,7 @@ class Syncer:
         # Save before unlinking: after a crash in between, reconcile() removes the leftover pending files.
         self.state.save()
         for record in verified:
-            unlink_pending(self.pending_path(record), record, self.log)
+            unlink_pending(self.pending_path(record), record, self.state, self.log)
             self.log.info('Verified: %s (workspace_updated_at_ms=%d)' % (record['file_name'],
                                                                         record['workspace_updated_at_ms']))
 
@@ -787,7 +828,8 @@ def acknowledge(state, out_dir, log, song, sha256, deployment):
     record.update({'status': 'verified', 'verified_at_ms': now_ms(), 'supersedes_unverified': False,
                    'last_status': 'ACKNOWLEDGED'})
     state.save()
-    unlink_pending(out_dir / record['file_name'], record, log)
+    unlink_pending(out_dir / record['file_name'], record, state, log)
+    state.save()
     log.info('Acknowledged: %s' % record['file_name'])
 
 
@@ -959,6 +1001,7 @@ def run_sync(args, log):
             if workspace is not None:
                 try:
                     syncer.verify_all()
+                    state.save()
                 except sqlite3.Error as error:
                     state.save()
                     log.error('workspace verification failed: %s' % error)

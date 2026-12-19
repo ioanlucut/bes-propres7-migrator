@@ -406,6 +406,31 @@ printf '{"inventory":[]}' > "$SOURCE/$D2/manifest.json"
 mkdir "$CASE_DIR/fresh"
 check "syncs a fresh Mac after a deletion" sync_run -o "$CASE_DIR/fresh" --state-dir "$CASE_DIR/fresh-state"
 check "never resurrects deleted songs on a fresh Mac" test "$(count_files "$CASE_DIR/fresh")" -eq 0
+rm -rf "$SOURCE/$D2"
+sync_run -o "$CASE_DIR/fresh" --state-dir "$CASE_DIR/fresh-state"
+check "keeps deletions when the latest folder disappears" test "$(count_files "$CASE_DIR/fresh")" -eq 0
+
+new_case compact-manifests
+deploy "$D1" "Song1.pro" "one"
+deploy "$D2" "Song2.pro" "two"
+"$PYTHON" - "$SOURCE/$D1" "$SOURCE/$D2" << 'EOF'
+import json, sys
+inventory = [{'id': str(i), 'fileName': 'Song%d.txt' % i} for i in range(50)]
+for folder in sys.argv[1:]:
+    json.dump({'inventory': inventory}, open(folder + '/manifest.json', 'w'))
+EOF
+sync_run
+check "caches only deployed titles and one full inventory" "$PYTHON" - "$STATE/state.json" "$D1" "$D2" << 'EOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state['manifest_cache'] == {sys.argv[2]: {'song1': '1'}, sys.argv[3]: {'song2': '2'}}
+assert state['latest_manifest']['deployment'] == sys.argv[3]
+assert len(state['latest_manifest']['ids']) == len(state['latest_manifest']['stems']) == 50
+EOF
+rm -rf "$SOURCE/$D2"
+sync_run
+check "prunes missing folders from the title cache" "$PYTHON" -c \
+    'import json, sys; assert list(json.load(open(sys.argv[1]))["manifest_cache"]) == [sys.argv[2]]' "$STATE/state.json" "$D1"
 
 new_case cached-manifest
 deploy "$D1" "Song.pro" "old" "X"
@@ -610,6 +635,21 @@ check "acknowledgement leaves unrelated bytes untouched" test "$(cat "$OUT/Song.
 check "warns about the changed pending file on acknowledgement" log_has "Warning: keeping Song.pro"
 sync_run
 check "reconciliation leaves unrelated bytes untouched" test "$(cat "$OUT/Song.pro")" = unrelated
+check "warns only once about the changed pending file" test "$(count_log_lines 'Warning: keeping Song.pro')" -eq 1
+
+new_case publish-conflict
+deploy "$D1" "Song.pro" "first" "X"
+sync_run
+printf 'unrelated' > "$OUT/Song.pro"
+deploy "$D2" "Song.pro" "second" "Y"
+sync_run
+sync_run
+check "never publishes over an unrelated pending file" test "$(cat "$OUT/Song.pro")" = unrelated
+check "logs a publish conflict only once" test "$(count_log_lines 'Warning: keeping Song.pro')" -eq 1
+check "keeps the previous owner staged until publication" test "$(state_field_by_key id:X status)" = staged
+rm "$OUT/Song.pro"
+sync_run
+check "retries the publication when the conflict clears" test "$(cat "$OUT/Song.pro")" = second
 
 new_case lock
 deploy "$D1" "Song.pro" "content"
@@ -820,6 +860,22 @@ db_put "$DB" "$LIBRARY/Zulu" "$(now_ms)"
 sync_with_db
 check "remembers the unverified title after its owner moves in the same run" test "$(state_field_by_key id:Y last_status)" = AMBIGUOUS
 check "keeps the new owner's revision pending" test -f "$OUT/Zulu.pro"
+
+new_case split-takeover
+deploy "$D1" "Song.pro" "old" "X"
+db_create "$DB"
+sync_with_db
+mkdir "$SOURCE/$D2"
+add_manifest_entry "$D2" "Song.pro" "Y"
+sync_with_db
+check "retires the old owner before the replacement arrives" test ! -e "$OUT/Song.pro"
+deploy "$D2" "Song.pro" "new"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+check "keeps a split-run title transfer ambiguous" test "$(state_field_by_key id:Y last_status)" = AMBIGUOUS
+check "consumes the saved unverified title" "$PYTHON" -c \
+    'import json, sys; assert not json.load(open(sys.argv[1]))["unverified_stems"]' "$STATE/state.json"
 
 new_case revision-ack
 deploy "$D1" "Song.pro" "A"

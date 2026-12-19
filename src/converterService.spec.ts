@@ -62,6 +62,7 @@ describe('converterService', () => {
         'c\u00e2ntare.pro',
       );
       expect(normalizeOutputFileNameKey('Maße.txt')).toBe('maße.pro');
+      expect(normalizeOutputFileNameKey('Song.RTF')).toBe('song.rtf');
     });
   });
 
@@ -94,6 +95,7 @@ describe('converterService', () => {
       ['NFC vs NFD', 'Ca\u0302ntare.txt', 'C\u00e2ntare.txt'],
       ['extension case', 'Song.txt', 'Song.TXT'],
       ['Greek final sigma', 'ΟΣ.txt', 'ος.txt'],
+      ['pass-through output', 'Song.txt', 'Song.pro'],
     ])('rejects a %s collision', (_, first, second) => {
       expect(
         getCollisionError([
