@@ -1,19 +1,29 @@
 #!/bin/bash
 #
-# Runs sync-via-gdrive.sh against throwaway folders and exits non-zero on the first failed check.
+# Runs sync-via-gdrive.sh (and its sync-via-gdrive.py engine) against throwaway folders and synthetic ProPresenter 22
+# workspace databases, and exits non-zero when a check fails. Bash 3.2 compatible, so it runs under macOS /bin/bash.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SYNC_SCRIPT="$SCRIPT_DIR/sync-via-gdrive.sh"
+BES_WRAPPER="$SCRIPT_DIR/../bes/bes_run_sync_every_minute.sh"
+PYTHON="${PYTHON_BIN:-python3}"
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sync-via-gdrive-test.XXXXXX")
-trap 'rm -rf "$WORK_DIR"' EXIT
-
-SOURCE_DIRECTORY="$WORK_DIR/source"
-OUT_DIRECTORY="$WORK_DIR/out"
-LOG_FILE="$WORK_DIR/sync-log.txt"
-mkdir -p "$SOURCE_DIRECTORY" "$OUT_DIRECTORY"
+HOLDER_PID=
+cleanup() {
+    if [ -n "$HOLDER_PID" ]; then
+        kill "$HOLDER_PID" 2> /dev/null
+    fi
+    chmod -R u+rwx "$WORK_DIR" 2> /dev/null
+    rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
 
 FAILURES=0
+IS_ROOT=false
+if [ "$(id -u)" -eq 0 ]; then
+    IS_ROOT=true
+fi
 
 check() {
     local description="$1"
@@ -27,43 +37,554 @@ check() {
     fi
 }
 
-count_pro_files() {
-    find "$1" -type f -name "*.pro" | wc -l | tr -d ' '
+section() {
+    echo "# $1"
+}
+
+# --- Helpers -----------------------------------------------------------------------------------------------------------
+
+# Starts a fresh case: SOURCE, OUT (pending), STATE, LOG, DB under a new folder
+new_case() {
+    CASE_DIR="$WORK_DIR/$1"
+    SOURCE="$CASE_DIR/source"
+    OUT="$CASE_DIR/pending"
+    STATE="$CASE_DIR/state"
+    LOG="$CASE_DIR/sync-log.txt"
+    DB="$CASE_DIR/workspace/DocumentStore/workspace-v1.sqlite3"
+    mkdir -p "$SOURCE" "$OUT"
+}
+
+# Runs the sync for the current case; extra arguments are appended
+sync_run() {
+    "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" --state-dir "$STATE" -l "$LOG" "$@" > "$CASE_DIR/stdout.txt" 2> "$CASE_DIR/stderr.txt"
+}
+
+sync_with_db() {
+    sync_run --workspace-db "$DB" --library "$LIBRARY" "$@"
+}
+
+verify_only() {
+    "$SYNC_SCRIPT" --verify-only --workspace-db "$1" --library "$LIBRARY" --song "$2" --staged-at-ms "$3" \
+        > /dev/null 2>&1
+    echo $?
+}
+
+# deploy <deployment> <file name> <content> [song id]: writes a .pro file, and a manifest entry when an ID is given
+deploy() {
+    mkdir -p "$SOURCE/$1"
+    printf '%s' "$3" > "$SOURCE/$1/$2"
+    if [ -n "$4" ]; then
+        "$PYTHON" - "$SOURCE/$1/manifest.json" "$2" "$4" << 'EOF'
+import json, os, re, sys
+path, file_name, song_id = sys.argv[1:]
+data = json.load(open(path)) if os.path.exists(path) else {'inventory': []}
+data['inventory'].append({'id': song_id, 'fileName': re.sub(r'\.pro$', '.txt', file_name), 'contentHash': 'x'})
+json.dump(data, open(path, 'w'))
+EOF
+    fi
+}
+
+count_files() {
+    find "$1" -type f -name "${2:-*.pro}" | wc -l | tr -d ' '
 }
 
 count_log_lines() {
-    grep -c "$1" "$LOG_FILE"
+    grep -c -- "$1" "$LOG" 2> /dev/null || true
 }
 
-# Two deployments that both ship "Shared song.pro". The newer folder is created first, so the check below only
-# passes if the script orders folders by name rather than by creation or directory order.
-NEWER_DEPLOYMENT="$SOURCE_DIRECTORY/2024-04-09-17:19:05"
-OLDER_DEPLOYMENT="$SOURCE_DIRECTORY/2024-04-09-17:18:05"
-mkdir "$NEWER_DEPLOYMENT" "$OLDER_DEPLOYMENT"
-echo "newer" > "$NEWER_DEPLOYMENT/Shared song.pro"
-echo "older" > "$OLDER_DEPLOYMENT/Shared song.pro"
-touch "$NEWER_DEPLOYMENT/Newer only.pro" "$OLDER_DEPLOYMENT/Older only.pro"
-echo "{}" > "$NEWER_DEPLOYMENT/manifest.json"
+log_has() {
+    grep -q -F -- "$1" "$LOG"
+}
 
-"$SYNC_SCRIPT" -s "$SOURCE_DIRECTORY" -o "$OUT_DIRECTORY" -l "$LOG_FILE" > /dev/null
+now_ms() {
+    "$PYTHON" -c 'import time; print(int(time.time() * 1000))'
+}
 
-check "moves every .pro file into the output folder" test "$(count_pro_files "$OUT_DIRECTORY")" -eq 3
-check "leaves no .pro file behind in the source folders" test "$(count_pro_files "$SOURCE_DIRECTORY")" -eq 0
-check "keeps the newest deployment's version of a song" test "$(cat "$OUT_DIRECTORY/Shared song.pro")" = "newer"
-check "leaves manifest.json in its deployment folder" test -f "$NEWER_DEPLOYMENT/manifest.json"
-check "writes the run to the log file" test "$(count_log_lines "Script started")" -eq 1
+file_fingerprint() {
+    "$PYTHON" -c 'import hashlib, os, sys; s = os.stat(sys.argv[1]); print(s.st_mtime_ns, hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
 
-"$SYNC_SCRIPT" -s "$SOURCE_DIRECTORY" -o "$OUT_DIRECTORY" -l "$LOG_FILE" > /dev/null
+# Creates a workspace database with the real ProPresenter 22 `workspace_streams` schema
+db_create() {
+    mkdir -p "$(dirname "$1")"
+    "$PYTHON" - "$1" "${2:-delete}" << 'EOF'
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+connection.execute('PRAGMA journal_mode = %s' % sys.argv[2])
+connection.executescript('''
+CREATE TABLE workspace_streams (
+    document_id BLOB NOT NULL CHECK(length(document_id) = 16),
+    scope INTEGER NOT NULL CHECK(scope IN (0, 1)),
+    location_type INTEGER NOT NULL CHECK(location_type IN (0, 1)),
+    kind TEXT NOT NULL,
+    core_path TEXT,
+    availability INTEGER NOT NULL CHECK(availability IN (0, 1)),
+    snapshot BLOB,
+    version_vector BLOB,
+    sha256 BLOB CHECK(sha256 IS NULL OR length(sha256) = 32),
+    byte_count INTEGER NOT NULL CHECK(byte_count >= 0),
+    updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= 0),
+    last_shared_version_vector BLOB,
+    last_shared_version_vector_absence_reason INTEGER,
+    core_path_key TEXT,
+    PRIMARY KEY(document_id, scope)
+);
+CREATE UNIQUE INDEX workspace_collection_location ON workspace_streams(kind, core_path_key) WHERE location_type = 1;
+CREATE TABLE presentation_search (path TEXT);
+''')
+connection.commit()
+EOF
+}
 
-check "appends a second run instead of overwriting the log" test "$(count_log_lines "Script started")" -eq 2
-check "logs when there is nothing to sync" test "$(count_log_lines "No .pro files found")" -eq 1
+# db_put <db> <core path> <updated_at_ms> [content]: inserts or replaces a presentation row like ProPresenter does
+db_put() {
+    "$PYTHON" - "$@" << 'EOF'
+import hashlib, sqlite3, sys, unicodedata, uuid
+db, core_path, updated_at_ms = sys.argv[1:4]
+content = (sys.argv[4] if len(sys.argv) > 4 else core_path + updated_at_ms).encode('utf-8')
+key = unicodedata.normalize('NFC', core_path).lower()
+connection = sqlite3.connect(db)
+connection.execute("DELETE FROM workspace_streams WHERE kind = 'Presentation' AND core_path_key = ?", (key,))
+connection.execute(
+    "INSERT INTO workspace_streams (document_id, scope, location_type, kind, core_path, availability, snapshot, "
+    "version_vector, sha256, byte_count, updated_at_ms, core_path_key) VALUES (?, 0, 1, 'Presentation', ?, 0, ?, ?, "
+    "?, ?, ?, ?)",
+    (uuid.uuid4().bytes, core_path, content, b'vv', hashlib.sha256(content).digest(), len(content),
+     int(updated_at_ms), key))
+connection.commit()
+EOF
+}
+
+state_field() {
+    "$PYTHON" - "$STATE/state.json" "$1" "$2" << 'EOF'
+import json, sys
+songs = json.load(open(sys.argv[1]))['songs'].values()
+print([song for song in songs if song['file_name'] == sys.argv[2]][0][sys.argv[3]])
+EOF
+}
+
+LIBRARY="Cantece (nu modifica manual)"
+D1="2024-04-09-17:18:05"
+D2="2024-04-09-17:19:05"
+D3="2024-04-10-08:02:11"
+
+# --- 1. CLI validation -------------------------------------------------------------------------------------------------
+
+section "CLI validation"
+new_case cli
 
 prints_usage_for_help() {
     "$SYNC_SCRIPT" --help | grep -q "Usage:"
 }
-
 check "prints the usage for --help and exits successfully" prints_usage_for_help
-check "fails when a required argument is missing" test "$("$SYNC_SCRIPT" -s "$SOURCE_DIRECTORY" > /dev/null; echo $?)" -eq 1
+
+exit_code_of() {
+    "$@" > /dev/null 2>&1
+    echo $?
+}
+check "fails when a required argument is missing" \
+    test "$(exit_code_of "$SYNC_SCRIPT" -s "$SOURCE")" -eq 1
+check "fails when the last flag has no value" \
+    test "$(exit_code_of "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l)" -eq 1
+check "fails on an unknown option" \
+    test "$(exit_code_of "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" --bogus)" -eq 1
+
+missing_source_fails() {
+    ! "$SYNC_SCRIPT" -s "$CASE_DIR/nope" -o "$OUT" -l "$LOG" 2> "$CASE_DIR/stderr.txt" &&
+        grep -q "Error: source directory" "$CASE_DIR/stderr.txt" && log_has "Error: source directory"
+}
+check "fails and logs when the source folder is missing" missing_source_fails
+
+missing_out_fails() {
+    ! "$SYNC_SCRIPT" -s "$SOURCE" -o "$CASE_DIR/nope" -l "$LOG" 2> /dev/null && log_has "Error: out directory does not exist"
+}
+check "fails and logs when the out folder is missing" missing_out_fails
+
+if [ "$IS_ROOT" = false ]; then
+    unwritable_out_fails() {
+        mkdir -p "$CASE_DIR/readonly-out"
+        chmod 555 "$CASE_DIR/readonly-out"
+        ! "$SYNC_SCRIPT" -s "$SOURCE" -o "$CASE_DIR/readonly-out" -l "$LOG" 2> /dev/null &&
+            log_has "Error: out directory is not writable"
+    }
+    check "fails and logs when the out folder is not writable" unwritable_out_fails
+fi
+
+state_inside_out_fails() {
+    ! "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" --state-dir "$OUT/state" -l "$LOG" 2> /dev/null &&
+        log_has "must not be inside the out directory"
+}
+check "refuses a state folder inside the out folder" state_inside_out_fails
+
+broken_python_fails() {
+    PYTHON_BIN="$CASE_DIR/no-python3" "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" 2> "$CASE_DIR/stderr.txt"
+    [ $? -eq 1 ] && grep -q "Error: no working python3" "$CASE_DIR/stderr.txt" && log_has "Error: no working python3"
+}
+check "fails and logs to stderr and the log file when python3 is missing" broken_python_fails
+
+printf '#!/bin/bash\nexit 1\n' > "$CASE_DIR/shim-python3"
+chmod +x "$CASE_DIR/shim-python3"
+check "rejects a python3 shim that cannot run Python" \
+    test "$(PYTHON_BIN="$CASE_DIR/shim-python3" exit_code_of "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG")" -eq 1
+
+# --- 2. Staging and ordering -------------------------------------------------------------------------------------------
+
+section "Staging and ordering"
+new_case staging
+
+# The newer folder is created first, so the check only passes when folders are ordered by name
+deploy "$D2" "Shared song.pro" "newer"
+deploy "$D1" "Shared song.pro" "older"
+deploy "$D2" "Newer only.pro" "n"
+deploy "$D1" "Older only.pro" "o"
+echo "{}" > "$SOURCE/$D2/manifest.json"
+
+"$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" > /dev/null
+DEFAULT_STATE="$CASE_DIR/pending-state"
+
+check "stages every song into the pending folder" test "$(count_files "$OUT")" -eq 3
+check "keeps the newest deployment's version of a song" test "$(cat "$OUT/Shared song.pro")" = "newer"
+check "leaves every .pro file in Google Drive" test "$(count_files "$SOURCE")" -eq 4
+check "leaves manifest.json in its deployment folder" test -f "$SOURCE/$D2/manifest.json"
+check "keeps a recoverable archive copy" test "$(cat "$DEFAULT_STATE/staged/$D2/Shared song.pro")" = "newer"
+check "puts the default state folder next to the pending folder" test -f "$DEFAULT_STATE/state.json"
+check "keeps only .pro files in the pending folder" test "$(find "$OUT" -mindepth 1 | wc -l | tr -d ' ')" -eq 3
+check "writes the run to the log file" test "$(count_log_lines "Script started")" -eq 1
+check "logs every staged song" test "$(count_log_lines "^Staged ")" -eq 4
+
+"$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" > /dev/null
+
+check "appends a second run instead of overwriting the log" test "$(count_log_lines "Script started")" -eq 2
+check "logs a finish line for every run" test "$(count_log_lines "Script finished")" -eq 2
+check "logs when nothing changed" test "$(count_log_lines "No new or updated .pro files to stage")" -eq 1
+check "does not stage unchanged songs again" test "$(count_log_lines "^Staged ")" -eq 4
+
+new_case empty-source
+sync_run
+check "logs when the source has no .pro files" test "$(count_log_lines "No .pro files found")" -eq 1
+
+new_case same-deployment-update
+deploy "$D1" "Song.pro" "first"
+sync_run
+sleep 1
+deploy "$D1" "Song.pro" "second, rewritten by Google Drive"
+sync_run
+check "stages a song rewritten in the same deployment folder" test "$(cat "$OUT/Song.pro")" = "second, rewritten by Google Drive"
+
+# --- 3. Robustness and safety ------------------------------------------------------------------------------------------
+
+section "Robustness and safety"
+new_case invalid-folder
+deploy "$D1" "Song.pro" "real"
+deploy "backup" "Song.pro" "backup"
+deploy "zzz-not-a-date" "Song.pro" "zzz"
+sync_run
+check "ignores folders that are not deployment folders" test "$(cat "$OUT/Song.pro")" = "real"
+check "warns about ignored folders" log_has "ignoring folder \"backup\""
+
+new_case empty-file
+deploy "$D1" "Song.pro" ""
+sync_run
+check "skips an empty .pro file" test ! -e "$OUT/Song.pro"
+check "warns about the empty .pro file" log_has "skipping empty Song.pro"
+printf 'filled' > "$SOURCE/$D1/Song.pro"
+sync_run
+check "stages the file once Google Drive has filled it" test "$(cat "$OUT/Song.pro")" = "filled"
+
+new_case late-arrival
+deploy "$D2" "Song.pro" "newer"
+sync_run
+deploy "$D1" "Song.pro" "older, arrived late"
+sync_run
+check "skips an older deployment that arrives late" test "$(cat "$OUT/Song.pro")" = "newer"
+check "warns about the late deployment" log_has "skipping Song.pro from $D1"
+
+new_case late-arrival-rename
+deploy "$D2" "New name.pro" "newer" "SONG-ID"
+sync_run
+deploy "$D1" "Old name.pro" "older, arrived late" "SONG-ID"
+sync_run
+check "skips a late older revision of a renamed song" test ! -e "$OUT/Old name.pro"
+check "keeps the renamed song pending" test "$(cat "$OUT/New name.pro")" = "newer"
+
+new_case rename
+deploy "$D1" "Old name.pro" "v1" "SONG-ID"
+sync_run
+deploy "$D2" "old NAME.pro" "v2" "SONG-ID"
+sync_run
+check "replaces the pending file of a renamed song" test "$(ls "$OUT")" = "old NAME.pro"
+
+new_case reconcile
+deploy "$D1" "Song.pro" "content"
+sync_run
+rm "$OUT/Song.pro"
+sync_run
+check "restores a deleted pending file from the archive" test "$(cat "$OUT/Song.pro")" = "content"
+check "logs the restore" log_has "Restored Song.pro"
+
+new_case lock
+deploy "$D1" "Song.pro" "content"
+mkdir -p "$STATE"
+"$PYTHON" -c '
+import fcntl, sys, time
+handle = open(sys.argv[1], "a")
+fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(60)
+' "$STATE/sync.lock" "$CASE_DIR/locked" &
+HOLDER_PID=$!
+while [ ! -e "$CASE_DIR/locked" ]; do sleep 0.1; done
+sync_run
+LOCKED_EXIT=$?
+check "exits successfully while another run holds the lock" test "$LOCKED_EXIT" -eq 0
+check "logs the skipped run" log_has "Skipped: another sync run is active"
+check "leaves the state untouched while locked" test ! -e "$STATE/state.json"
+check "stages nothing while locked" test ! -e "$OUT/Song.pro"
+kill -9 "$HOLDER_PID" 2> /dev/null
+wait "$HOLDER_PID" 2> /dev/null
+HOLDER_PID=
+sync_run
+check "runs again once the lock holder was killed" test "$(cat "$OUT/Song.pro")" = "content"
+
+new_case failed-copy
+deploy "$D1" "Song.pro" "content"
+mkdir "$OUT/Song.pro"
+sync_run
+FAILED_EXIT=$?
+check "fails when a song cannot be copied into the pending folder" test "$FAILED_EXIT" -eq 1
+check "does not log a song it could not stage" test "$(count_log_lines "^Staged ")" -eq 0
+check "logs the staging error" log_has "Error: staging stopped"
+rmdir "$OUT/Song.pro"
+deploy "$D2" "Song.pro" "newer"
+sync_run
+check "stages the newest version on retry" test "$(cat "$OUT/Song.pro")" = "newer"
+
+new_case performance
+mkdir -p "$SOURCE/$D1"
+"$PYTHON" -c '
+import sys
+for index in range(2000):
+    open("%s/Song %04d.pro" % (sys.argv[1], index), "w").write("content %d" % index)
+' "$SOURCE/$D1"
+sync_run
+# Unreadable sources make any hashing fail, so a clean second run proves the scan only used stat()
+chmod 000 "$SOURCE/$D1"/*.pro
+START_SECONDS=$(date +%s)
+sync_run
+PERF_EXIT=$?
+ELAPSED_SECONDS=$(($(date +%s) - START_SECONDS))
+chmod 644 "$SOURCE/$D1"/*.pro
+check "stages 2,000 songs" test "$(count_files "$OUT")" -eq 2000
+if [ "$IS_ROOT" = false ]; then
+    check "re-scans 2,000 unchanged songs without reading them" test "$PERF_EXIT" -eq 0
+fi
+check "re-scans 2,000 unchanged songs in under 5 seconds (${ELAPSED_SECONDS}s)" test "$ELAPSED_SECONDS" -lt 5
+
+# --- 4. ProPresenter 22 workspace verification -------------------------------------------------------------------------
+
+section "ProPresenter 22 workspace verification"
+
+new_case verified
+deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+db_put "$DB" "$LIBRARY/Song" 1000
+sync_with_db
+check "keeps a song pending while the workspace row predates staging" test -e "$OUT/Song.pro"
+check "logs the song as OUTDATED" log_has "Pending: OUTDATED Song.pro"
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+check "removes a song from the pending folder once imported" test ! -e "$OUT/Song.pro"
+check "logs the workspace timestamp of the verified song" log_has "Verified: Song.pro (workspace_updated_at_ms="
+check "keeps the archive copy of a verified song" test -e "$STATE/staged/$D1/Song.pro"
+check "records the song as verified" test "$(state_field Song.pro status)" = "verified"
+sync_with_db
+check "does not stage a verified song again" test "$(count_log_lines "^Staged ")" -eq 1
+check "keeps the pending folder empty on re-runs" test "$(count_files "$OUT")" -eq 0
+
+new_case verified-leftover
+deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+cp "$STATE/staged/$D1/Song.pro" "$OUT/Song.pro"
+sync_with_db
+check "removes a leftover pending file of a verified song" test ! -e "$OUT/Song.pro"
+
+new_case unchanged-row
+deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+db_put "$DB" "$LIBRARY/Song" 4102444800000 "same"
+sync_with_db
+check "keeps a song pending while its workspace row is unchanged since staging" test -e "$OUT/Song.pro"
+
+new_case missing
+deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+db_put "$DB" "Cantece auto importate (nu modifica manual)/Song" 4102444800000
+"$PYTHON" -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("INSERT INTO presentation_search VALUES (?)", (sys.argv[2],)); c.commit()' \
+    "$DB" "$LIBRARY/Song"
+sync_with_db
+check "keeps a song pending while it is missing from the library" test -e "$OUT/Song.pro"
+check "logs the song as MISSING" log_has "Pending: MISSING Song.pro"
+check "returns MISSING for a song only in another library or in presentation_search" \
+    test "$(verify_only "$DB" "Song" 0)" -eq 12
+
+new_case duplicate
+DUP_TITLE="Song (live) 100%_[x]"
+deploy "$D1" "$DUP_TITLE.pro" "content"
+db_create "$DB"
+sync_with_db
+STAGED_AT=$(state_field "$DUP_TITLE.pro" staged_at_ms)
+db_put "$DB" "$LIBRARY/$DUP_TITLE" "$(now_ms)"
+db_put "$DB" "$LIBRARY/$DUP_TITLE-1" "$(now_ms)"
+sync_with_db
+check "keeps a song pending when ProPresenter made a numbered copy" test -e "$OUT/$DUP_TITLE.pro"
+check "logs the numbered copy" log_has "Warning: DUPLICATE $DUP_TITLE.pro"
+check "returns DUPLICATE for <title>-1 next to the exact row" test "$(verify_only "$DB" "$DUP_TITLE" "$STAGED_AT")" -eq 10
+check "ignores a numbered copy older than the staging" test "$(verify_only "$DB" "$DUP_TITLE" 4102444800000)" -eq 11
+
+DUP_DB="$CASE_DIR/only-copy.sqlite3"
+db_create "$DUP_DB"
+db_put "$DUP_DB" "$LIBRARY/$DUP_TITLE-1-1" 2000
+check "returns DUPLICATE for <title>-1-1 without the exact row" test "$(verify_only "$DUP_DB" "$DUP_TITLE" 1000)" -eq 10
+LIKE_DB="$CASE_DIR/like.sqlite3"
+db_create "$LIKE_DB"
+db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE" 2000
+db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE-live" 2000
+db_put "$LIKE_DB" "$LIBRARY/Song (live) 100X_[x]-1" 2000
+check "ignores titles that only look like numbered copies" test "$(verify_only "$LIKE_DB" "$DUP_TITLE" 1000)" -eq 0
+
+new_case ambiguous
+deploy "$D1" "Song.pro" "revision A"
+db_create "$DB"
+sync_with_db
+deploy "$D2" "Song.pro" "revision B"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+check "keeps a revision pending when it replaced an unverified one" test "$(cat "$OUT/Song.pro")" = "revision B"
+check "logs the song as AMBIGUOUS" log_has "Warning: AMBIGUOUS Song.pro"
+"$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack "Song" > /dev/null
+check "removes an acknowledged song from the pending folder" test ! -e "$OUT/Song.pro"
+check "logs the acknowledgement" log_has "Acknowledged: Song.pro"
+check "fails to acknowledge an unknown song" \
+    test "$(exit_code_of "$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack "Nope")" -eq 1
+
+new_case same-run-revisions
+deploy "$D1" "Song.pro" "revision A"
+deploy "$D2" "Song.pro" "revision B"
+db_create "$DB"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+sync_with_db
+check "verifies a song when its older revisions were never pending" test ! -e "$OUT/Song.pro"
+
+new_case verify-cmd
+deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+sync_with_db
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+printf '#!/bin/bash\necho "slides differ for $4"\nexit 3\n' > "$CASE_DIR/reject.sh"
+printf '#!/bin/bash\n[ -f "$1" ] && [ -f "$2" ] && [ "$4" = "Song" ]\n' > "$CASE_DIR/accept.sh"
+chmod +x "$CASE_DIR/reject.sh" "$CASE_DIR/accept.sh"
+sync_with_db --verify-cmd "$CASE_DIR/reject.sh"
+check "keeps a song pending when --verify-cmd rejects it" test -e "$OUT/Song.pro"
+check "logs the --verify-cmd reason" log_has "verify-cmd exited 3: slides differ for Song"
+sync_with_db --verify-cmd "$CASE_DIR/accept.sh"
+check "verifies a song when --verify-cmd accepts it" test ! -e "$OUT/Song.pro"
+
+new_case unicode
+NFD_TITLE=$(printf 'B- Doar Unul e vrednic s\xcc\xa6i biruitor')
+NFC_TITLE=$(printf 'B- Doar Unul e vrednic \xc8\x99i biruitor')
+db_create "$DB"
+db_put "$DB" "$LIBRARY/$NFD_TITLE" 2000
+db_put "$DB" "$LIBRARY/Masse" 2000
+check "verifies a Romanian NFD title" test "$(verify_only "$DB" "$NFD_TITLE" 1000)" -eq 0
+check "verifies the same Romanian title in NFC" test "$(verify_only "$DB" "$NFC_TITLE" 1000)" -eq 0
+check "verifies a title in another case" test "$(verify_only "$DB" "masse" 1000)" -eq 0
+check "keeps Maße apart from Masse" test "$(verify_only "$DB" "Maße" 1000)" -eq 12
+deploy "$D1" "$NFD_TITLE.pro" "content"
+sync_with_db
+db_put "$DB" "$LIBRARY/$NFC_TITLE" "$(now_ms)"
+sync_with_db
+check "clears a pending NFD song imported under its NFC title" test "$(count_files "$OUT")" -eq 0
+
+new_case workspaces-root
+ROOT="$CASE_DIR/Workspaces"
+db_create "$ROOT/one/DocumentStore/workspace-v1.sqlite3"
+db_put "$ROOT/one/DocumentStore/workspace-v1.sqlite3" "$LIBRARY/Song" 2000
+root_verify() {
+    "$SYNC_SCRIPT" --verify-only --workspaces-root "$ROOT" --library "$LIBRARY" --song Song --staged-at-ms 1000 \
+        > /dev/null 2> "$CASE_DIR/stderr.txt"
+    echo $?
+}
+check "uses the only workspace under --workspaces-root" test "$(root_verify)" -eq 0
+db_create "$ROOT/two/DocumentStore/workspace-v1.sqlite3"
+check "fails when several workspaces exist" test "$(root_verify)" -eq 1
+check "lists every workspace candidate" grep -q "one/DocumentStore.*two/DocumentStore" "$CASE_DIR/stderr.txt"
+EMPTY_ROOT="$CASE_DIR/EmptyWorkspaces"
+mkdir -p "$EMPTY_ROOT"
+check "fails when no workspace exists" test "$(exit_code_of "$SYNC_SCRIPT" --verify-only --workspaces-root "$EMPTY_ROOT" --song Song --staged-at-ms 0)" -eq 1
+
+new_case wal
+WAL_DB="$CASE_DIR/wal/workspace-v1.sqlite3"
+db_create "$WAL_DB" wal
+db_put "$WAL_DB" "$LIBRARY/Old" 2000
+"$PYTHON" -c '
+import sqlite3, sys, time
+connection = sqlite3.connect(sys.argv[1])
+connection.execute("PRAGMA wal_autocheckpoint = 0")
+connection.execute("UPDATE workspace_streams SET core_path = ?, core_path_key = lower(?)", (sys.argv[2], sys.argv[2]))
+connection.commit()
+open(sys.argv[3], "w").close()
+time.sleep(60)
+' "$WAL_DB" "$LIBRARY/Song" "$CASE_DIR/written" &
+HOLDER_PID=$!
+while [ ! -e "$CASE_DIR/written" ]; do sleep 0.1; done
+WAL_BEFORE=$(file_fingerprint "$WAL_DB")
+check "reads updates still in the WAL file" test "$(verify_only "$WAL_DB" "Song" 1000)" -eq 0
+check "leaves a WAL database file unchanged" test "$(file_fingerprint "$WAL_DB")" = "$WAL_BEFORE"
+kill "$HOLDER_PID" 2> /dev/null
+wait "$HOLDER_PID" 2> /dev/null
+HOLDER_PID=
+
+if [ "$IS_ROOT" = false ]; then
+    new_case read-only
+    RO_DIR="$CASE_DIR/Work #1 ?space"
+    RO_DB="$RO_DIR/workspace-v1.sqlite3"
+    db_create "$RO_DB"
+    db_put "$RO_DB" "$LIBRARY/Song" 2000
+    chmod 444 "$RO_DB"
+    chmod 555 "$RO_DIR"
+    RO_BEFORE="$(ls -A "$RO_DIR") $(file_fingerprint "$RO_DB")"
+    check "verifies a read-only database in a read-only folder with # and ? in its path" \
+        test "$(verify_only "$RO_DB" "Song" 1000)" -eq 0
+    check "returns OUTDATED for a row older than the staging" test "$(verify_only "$RO_DB" "Song" 3000)" -eq 11
+    check "creates no file next to the database" test "$(ls -A "$RO_DIR") $(file_fingerprint "$RO_DB")" = "$RO_BEFORE"
+    chmod 755 "$RO_DIR"
+fi
+
+# --- 5. Fresh install of the BES wrapper -------------------------------------------------------------------------------
+
+section "BES wrapper"
+FAKE_HOME="$WORK_DIR/home"
+INSTALL_DIR="$FAKE_HOME/Documents/pp7/sync"
+mkdir -p "$INSTALL_DIR" "$FAKE_HOME/My Drive/PP7 Generated songs/$D1"
+cp "$SYNC_SCRIPT" "$SCRIPT_DIR/sync-via-gdrive.py" "$INSTALL_DIR/"
+cp "$BES_WRAPPER" "$INSTALL_DIR/run_sync_every_minute.sh"
+printf 'content' > "$FAKE_HOME/My Drive/PP7 Generated songs/$D1/Song.pro"
+FAKE_DB="$FAKE_HOME/Library/Application Support/RenewedVision/ProPresenter/Workspaces/ABC/DocumentStore/workspace-v1.sqlite3"
+db_create "$FAKE_DB"
+
+(cd / && HOME="$FAKE_HOME" "$INSTALL_DIR/run_sync_every_minute.sh" > /dev/null 2>&1)
+BES_EXIT=$?
+check "runs cleanly from cron's working folder in a fresh home" test "$BES_EXIT" -eq 0
+check "creates the log folder" test "$(count_files "$INSTALL_DIR/log" "*-sync-log.txt")" -eq 1
+check "creates the state folder" test -f "$INSTALL_DIR/state/state.json"
+check "stages the song into the pending folder" test -f "$INSTALL_DIR/pending/Song.pro"
+LOG="$(find "$INSTALL_DIR/log" -name "*-sync-log.txt")"
+check "checks the song against the BES library" log_has "Pending: MISSING Song.pro: not in library \"$LIBRARY\""
 
 if [ "$FAILURES" -ne 0 ]; then
     echo "$FAILURES check(s) failed."
