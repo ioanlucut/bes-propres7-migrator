@@ -1,6 +1,6 @@
 # Presentation PC sync (Windows)
 
-The Windows version of the last hop, which the BES presentation PC ran before it moved to a Mac. It does what [Presentation Mac sync](../client-sync-macos/README.md) does: Google Drive for desktop mirrors the deploy folders onto the PC, and a scheduled task moves the new `.pro` files into the ProPresenter library every 5 minutes.
+The Windows version of the last hop, which the BES presentation PC ran before it moved to a Mac. It works like the earlier [Presentation Mac sync](../client-sync-macos/README.md), before ProPresenter 22: Google Drive for desktop mirrors the deploy folders onto the PC, and a scheduled task moves the new `.pro` files into the ProPresenter library every 5 minutes.
 
 | File                                                   | Role                                                                                                                                 |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -30,4 +30,4 @@ Each run appends to the log file. Runs that find nothing to move go to a sibling
 
 ## Behavior worth knowing
 
-The ordering, the files that stay in Google Drive and the manual deletions work as on the Mac; see [Behavior worth knowing](../client-sync-macos/README.md#behavior-worth-knowing).
+The deployment-folder ordering and the manual deletions work as on the Mac, but here the `.pro` files move out of Google Drive; see [Behavior worth knowing](../client-sync-macos/README.md#behavior-worth-knowing).
