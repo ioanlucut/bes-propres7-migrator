@@ -12,7 +12,6 @@ import {
   MANIFEST_FILE_NAME,
   PRO_EXTENSION,
   SONGS_TO_BE_DELETED_FILE_NAME,
-  TXT_EXTENSION,
 } from './constants';
 import {
   getClosestVersionedDir,
@@ -28,15 +27,93 @@ import {
 import { parseSong } from './songsParser';
 import { generateManifest } from './manifestGenerator';
 
+const TXT_EXTENSION_END_REGEX = /\.txt$/i;
+
+export const toOutputProFileName = (fileName: string) =>
+  fileName.replace(TXT_EXTENSION_END_REGEX, PRO_EXTENSION);
+
+export const toNormalizedOutputFileName = (fileName: string) =>
+  toOutputProFileName(fileName).normalize('NFC').toLowerCase();
+
+export type OutputFileNameCollision = {
+  normalizedOutputFileName: string;
+  entries: {
+    id: string;
+    fileName: string;
+    sourceFilePath?: string;
+  }[];
+};
+
+export const findOutputFileNameCollisions = (
+  songs: Pick<DeployableSong, 'fileName' | 'sourceFilePath' | 'song'>[],
+): OutputFileNameCollision[] => {
+  const byOutputName = songs.reduce(
+    (groups, { fileName, sourceFilePath, song }) => {
+      const key = toNormalizedOutputFileName(fileName);
+      const entries = groups.get(key) ?? [];
+
+      entries.push({
+        id: song.id,
+        fileName,
+        sourceFilePath,
+      });
+      groups.set(key, entries);
+
+      return groups;
+    },
+    new Map<string, OutputFileNameCollision['entries']>(),
+  );
+
+  return Array.from(byOutputName.entries())
+    .filter(([, entries]) => entries.length > 1)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([normalizedOutputFileName, entries]) => ({
+      normalizedOutputFileName,
+      entries: [...entries].sort((a, b) =>
+        (a.sourceFilePath ?? a.fileName).localeCompare(
+          b.sourceFilePath ?? b.fileName,
+        ),
+      ),
+    }));
+};
+
+export const assertUniqueOutputFileNames = (
+  songs: Pick<DeployableSong, 'fileName' | 'sourceFilePath' | 'song'>[],
+) => {
+  const collisions = findOutputFileNameCollisions(songs);
+
+  if (isEmpty(collisions)) {
+    return;
+  }
+
+  const details = collisions
+    .map(
+      ({ normalizedOutputFileName, entries }) =>
+        `"${normalizedOutputFileName}": ${entries
+          .map(
+            ({ id, fileName, sourceFilePath }) =>
+              `${sourceFilePath ?? fileName} (id: ${id})`,
+          )
+          .join(', ')}`,
+    )
+    .join('; ');
+
+  throw new Error(
+    `Duplicate output .pro file names detected after Unicode NFC normalization and case folding: ${details}`,
+  );
+};
+
 export const getConvertedAndWrittenToLocalOutDirSongs = (
   songsToGenerate: DeployableSong[],
   dir: string,
   config: Config,
-) =>
-  songsToGenerate.map(({ fileName, song }) => {
+) => {
+  assertUniqueOutputFileNames(songsToGenerate);
+
+  return songsToGenerate.map(({ fileName, song }) => {
     const songInProPresenter7Format = convertSongToProPresenter7(song, config);
 
-    const songFileName = fileName.replace(TXT_EXTENSION, PRO_EXTENSION);
+    const songFileName = toOutputProFileName(fileName);
     const songFilePath = path.join(dir, songFileName);
 
     fs.writeFileSync(
@@ -53,6 +130,7 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
       songFilePath,
     } as ConvertedFileStats;
   });
+};
 
 export const getPreviousDeploymentDirectory = (
   deploymentDate: Date,
@@ -126,9 +204,10 @@ export const getDeployableSongs = async (sourceDir: string) =>
   (await recursive(sourceDir, [DS_STORE_FILE])).map((filePath) => {
     const fileAsText = fs.readFileSync(filePath).toString();
     const fileName = path.basename(filePath);
+    const sourceFilePath = path.relative(sourceDir, filePath);
     const song = parseSong(fileAsText);
 
-    return { song, fileName, fileAsText } as DeployableSong;
+    return { song, fileName, fileAsText, sourceFilePath } as DeployableSong;
   });
 
 export const getBasicDeploymentInfo = async (
@@ -151,6 +230,8 @@ export const getBasicDeploymentInfo = async (
       )}`,
     );
   }
+
+  assertUniqueOutputFileNames(deployableSongs);
 
   const currentManifest = {
     inventory: await generateManifest(deployableSongs),
