@@ -12,22 +12,22 @@ A worship library kept as plain text in Git and treated the way infrastructure a
 
 ProPresenter is built for editing one presentation at a time. A church library of almost two thousand songs needs what software teams take for granted, so this project gives it the same workflow as infrastructure as code:
 
-| Practice                  | Songs kept in ProPresenter by hand              | Songs as code                                                                                      |
-| ------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Source of truth           | The library on one Mac                          | Plain `.txt` files in Git ([`bes-lyrics`](https://github.com/ioanlucut/bes-lyrics))                |
-| Declarative               | Build groups and the arrangement slide by slide | Declare the sections and write the order as `v1,c,v2,c`                                            |
-| Review                    | None                                            | Every change is a pull request with a diff                                                         |
-| Formatting and validation | By eye                                          | A Prettier plugin formats songs, and CI validates structure, IDs and file names before merge       |
-| History                   | None                                            | `git log` and `git blame` for every line of every song                                             |
-| Build                     | Done in the app                                 | The migrator compiles text into native `.pro` files                                                |
-| Plan and apply            | Copy whatever looks changed                     | A manifest diff ships only new, changed or renamed songs, like `terraform plan` and `apply`        |
-| Idempotent                | —                                               | A deploy with no changes ships nothing                                                             |
-| Releases                  | Files overwritten in place                      | Append-only, timestamped deploy folders, each with its manifest                                    |
-| Delivery                  | Export, copy, import                            | Merge to `main`, deployed by CI in about 30 seconds, moved into the library on the Mac's next sync |
+| Practice                  | Songs kept in ProPresenter by hand              | Songs as code                                                                                |
+| ------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Source of truth           | The library on one Mac                          | Plain `.txt` files in Git ([`bes-lyrics`](https://github.com/ioanlucut/bes-lyrics))          |
+| Declarative               | Build groups and the arrangement slide by slide | Declare the sections and write the order as `v1,c,v2,c`                                      |
+| Review                    | None                                            | Every change is a pull request with a diff                                                   |
+| Formatting and validation | By eye                                          | A Prettier plugin formats songs, and CI validates structure, IDs and file names before merge |
+| History                   | None                                            | `git log` and `git blame` for every line of every song                                       |
+| Build                     | Done in the app                                 | The migrator compiles text into native `.pro` files                                          |
+| Plan and apply            | Copy whatever looks changed                     | A manifest diff ships only new, changed or renamed songs, like `terraform plan` and `apply`  |
+| Idempotent                | —                                               | A deploy with no changes ships nothing                                                       |
+| Releases                  | Files overwritten in place                      | Append-only, timestamped deploy folders, each with its manifest                              |
+| Delivery                  | Export, copy, import                            | Merge to `main`, deployed by CI in about 30 seconds, staged on the Mac for a one-step import |
 
 ## In production
 
-Since March 2023 the migrator has built the whole worship library of Biserica Emanuel Sibiu (BES), a church in Sibiu, Romania: about 1,900 songs kept in [`bes-lyrics`](https://github.com/ioanlucut/bes-lyrics). Every merge there runs a deploy that takes about 30 seconds, and the presentation Mac picks up the result on its next sync. Songs reach ProPresenter without being imported or edited by hand; only removals are still done manually.
+Since March 2023 the migrator has built the whole worship library of Biserica Emanuel Sibiu (BES), a church in Sibiu, Romania: about 1,900 songs kept in [`bes-lyrics`](https://github.com/ioanlucut/bes-lyrics). Every merge there runs a deploy that takes about 30 seconds, and the presentation Mac stages the result on its next sync. Since ProPresenter 22, an operator imports the staged songs in one step and the sync checks the import; nobody edits songs by hand, and removals are still done manually.
 
 ![A real BES song in ProPresenter 7: the Groups row holds each section once, the BES arrangement replays the chorus where it is sung, and the first Blank slide carries the setup macro](docs/assets/propresenter-outcome.png)
 
@@ -43,7 +43,7 @@ Since March 2023 the migrator has built the whole worship library of Biserica Em
 
 - **Romanian typography survives RTF.** Slide text is RTF, which needs non-ASCII letters escaped and swallows the space after a control word; the converter escapes `ă â î ș ț` and `„ ” ‘ ’` so they render correctly, and snapshot tests pin the output.
 
-- **The last mile is automated too.** A cron job on the presentation Mac moves each deploy into the ProPresenter library ([`client-sync-macos/`](client-sync-macos/), or a scheduled task on Windows in [`client-sync-windows/`](client-sync-windows/)), and a one-click AppleScript switches the displays between ProPresenter and PowerPoint layouts ([`displays-switch/`](displays-switch/)).
+- **The last mile is automated too.** A cron job on the presentation Mac stages each deploy for import and checks the ProPresenter workspace until the import landed ([`client-sync-macos/`](client-sync-macos/); the older Windows scheduled task in [`client-sync-windows/`](client-sync-windows/) moves files into the library), and a one-click AppleScript switches the displays between ProPresenter and PowerPoint layouts ([`displays-switch/`](displays-switch/)).
 
 - **The docs are tested.** The song examples are parsed in CI, the section-code table is checked against the parser, and every link is verified, internal and external. [How the docs stay true →](docs/README.md#keeping-the-docs-true)
 
@@ -102,7 +102,7 @@ src/                 parser, protobuf converter, local and Google Drive deploy r
 proto/               ProPresenter 7 protobuf schemas and the generated TypeScript
 rtfs/                RTF template used for slide text
 mocks/               song fixtures for the tests
-client-sync-macos/   cron sync from Google Drive into the ProPresenter library
+client-sync-macos/   cron sync from Google Drive to a pending folder, verified against ProPresenter
 client-sync-windows/ the same sync as a Windows scheduled task
 displays-switch/     one-click display layouts for ProPresenter and PowerPoint
 windows-templates/   reference .pro files saved by ProPresenter for Windows

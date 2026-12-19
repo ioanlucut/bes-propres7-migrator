@@ -98,4 +98,4 @@ The local mode follows the same steps against sub-folders of `LOCAL_OUT_DIR` and
 
 ## After the upload
 
-Google Drive for desktop mirrors the deploy folders onto the presentation Mac, where a cron job moves the `.pro` files into the ProPresenter library every minute; see [Presentation Mac sync](../client-sync-macos/README.md). Removed songs are listed but deleted by hand, so an automated mistake can never delete a song from a live library.
+Google Drive for desktop mirrors the deploy folders onto the presentation Mac, where a cron job stages the newest `.pro` files in a pending folder every minute for a manual ProPresenter import, and clears each song once a read-only check of the ProPresenter workspace database shows the import; see [Presentation Mac sync](../client-sync-macos/README.md). Removed songs are listed but deleted by hand, so an automated mistake can never delete a song from a live library.
