@@ -160,11 +160,23 @@ export const getSongDiffFromManifest = (
     );
   });
 
+  const currentWritersByOutputFileNameKey = groupBy(
+    newManifest.inventory,
+    ({ fileName }) => normalizeOutputFileNameKey(fileName),
+  );
+  const isStillWrittenByAnotherSong = (id: string, fileName: string) =>
+    (
+      currentWritersByOutputFileNameKey[normalizeOutputFileNameKey(fileName)] ??
+      []
+    ).some(({ id: writerId }) => writerId !== id);
+
   const toBeRemovedFileNames = previousManifest.inventory
     .filter(
       ({ id, fileName }) =>
         // File-name has changed
-        !isEqual(currentManifestHashMap[id]?.fileName, fileName),
+        !isEqual(currentManifestHashMap[id]?.fileName, fileName) &&
+        // and no other surviving song still writes the same .pro file
+        !isStillWrittenByAnotherSong(id, fileName),
     )
     .map(({ id }) => previousManifestHashMap[id]?.fileName);
 

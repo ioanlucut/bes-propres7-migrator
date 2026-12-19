@@ -26,6 +26,8 @@ import unicodedata
 
 DEFAULT_LIBRARY = 'Cantece (nu modifica manual)'
 DEPLOYMENT_FORMAT = '%Y-%m-%d-%H:%M:%S'
+# Zero-padded, so name order is chronological order; strptime alone accepts "2024-9-01-00:00:00"
+DEPLOYMENT_PATTERN = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}:[0-9]{2}:[0-9]{2}')
 WORKSPACE_DB_GLOB = '*/DocumentStore/workspace-v1.sqlite3'
 STATE_VERSION = 1
 VERIFY_CMD_TIMEOUT_SECONDS = 60
@@ -251,14 +253,27 @@ class State:
         self.keys_by_stem = {}
         for key, record in self.songs.items():
             self.keys_by_stem.setdefault(record['normalized_stem'], set()).add(key)
+        self.saved = self.snapshot() if data else None
 
-    def save(self):
-        atomic_write_json(self.path, {
+    def serialize(self):
+        return {
             'version': STATE_VERSION,
             'songs': self.songs,
             'scan_cache': self.scan_cache,
             'notices': sorted(self.notices),
-        })
+        }
+
+    def save(self):
+        """Writes the state when it changed since it was loaded or last saved."""
+        data = self.serialize()
+        if data == self.saved:
+            return
+        atomic_write_json(self.path, data)
+        self.saved = self.snapshot()
+
+    def snapshot(self):
+        # A deep copy, so later changes to the records show up as a difference
+        return json.loads(json.dumps(self.serialize()))
 
     def archive_path(self, record):
         return self.staged_dir / record['deployment'] / record['file_name']
@@ -268,9 +283,24 @@ class State:
             return song_key, self.songs[song_key]
         # A song keyed by ID may adopt a record first seen without a manifest, never another song's ID record.
         for key in sorted(self.keys_by_stem.get(normalized_stem, ())):
-            if song_key.startswith('name:') or key.startswith('name:'):
+            if self.songs[key]['status'] != 'retired' and (song_key.startswith('name:') or key.startswith('name:')):
                 return key, self.songs[key]
         return song_key, None
+
+    def owners(self, normalized_stem, except_key):
+        """Records of other songs that still own the title (and so the pending file name)."""
+        return [(key, self.songs[key]) for key in sorted(self.keys_by_stem.get(normalized_stem, ()))
+                if key != except_key and self.songs[key]['status'] != 'retired']
+
+    def remove(self, song_key):
+        record = self.songs.pop(song_key)
+        self.keys_by_stem.get(record['normalized_stem'], set()).discard(song_key)
+        return record
+
+    def owns_file_name(self, file_name):
+        wanted = normalize_key(file_name)
+        return any(normalize_key(record['file_name']) == wanted
+                   for record in self.songs.values() if record['status'] != 'retired')
 
     def put(self, song_key, record, previous_key=None):
         for key in (previous_key, song_key):
@@ -314,6 +344,8 @@ def list_deployments(source_dir, log, state):
         if not path.is_dir() or entry.startswith('.'):
             continue
         try:
+            if not DEPLOYMENT_PATTERN.fullmatch(entry):
+                raise ValueError(entry)
             datetime.datetime.strptime(entry, DEPLOYMENT_FORMAT)
         except ValueError:
             log_once(log, state, 'folder:%s' % entry,
@@ -338,10 +370,30 @@ class Syncer:
         return self.out_dir / record['file_name']
 
     def stage_all(self):
-        found = 0
+        candidates, found = self.discover()
+        self.retire_orphaned_name_records(candidates)
+        winners = self.select_winners(candidates)
         staged = 0
-        self.seen_cache_keys = set()
+        for deployment in sorted({candidate['deployment'] for candidate in winners}):
+            for candidate in winners:
+                if candidate['deployment'] == deployment and self.stage_file(candidate):
+                    staged += 1
+            self.state.save()
+        seen_cache_keys = {candidate['cache_key'] for candidate in candidates}
+        for cache_key in set(self.state.scan_cache) - seen_cache_keys:
+            del self.state.scan_cache[cache_key]
+        self.state.save()
+        if found == 0:
+            self.log.info('No .pro files found in any folder.')
+        elif staged == 0:
+            self.log.info('No new or updated .pro files to stage.')
+
+    def discover(self):
+        """Lists the non-empty .pro files of every deployment folder, oldest deployment first."""
+        candidates = []
+        found = 0
         for deployment_dir in list_deployments(self.source_dir, self.log, self.state):
+            deployment = deployment_dir.name
             manifest_ids = None
             for file_name in sorted(os.listdir(str(deployment_dir))):
                 if not file_name.lower().endswith('.pro') or file_name.startswith('.'):
@@ -350,31 +402,93 @@ class Syncer:
                 if not source.is_file():
                     continue
                 found += 1
-                self.seen_cache_keys.add('%s/%s' % (deployment_dir.name, file_name))
+                cache_key = '%s/%s' % (deployment, file_name)
+                stat = source.stat()
+                if stat.st_size == 0:
+                    log_once(self.log, self.state, 'empty:%s' % cache_key,
+                             'skipping empty %s from %s; retrying next run' % (file_name, deployment))
+                    continue
                 if manifest_ids is None:
                     manifest_ids = read_manifest_ids(deployment_dir, self.log, self.state)
-                if self.stage_file(deployment_dir.name, source, manifest_ids):
-                    staged += 1
-            self.state.save()
-        for cache_key in set(self.state.scan_cache) - self.seen_cache_keys:
-            del self.state.scan_cache[cache_key]
-        if found == 0:
-            self.log.info('No .pro files found in any folder.')
-        elif staged == 0:
-            self.log.info('No new or updated .pro files to stage.')
+                normalized_stem = normalize_key(strip_extension(file_name, '.pro'))
+                song_id = manifest_ids.get(normalized_stem)
+                candidates.append({
+                    'deployment': deployment,
+                    'source': source,
+                    'file_name': file_name,
+                    'normalized_stem': normalized_stem,
+                    'song_id': song_id,
+                    'song_key': 'id:%s' % song_id if song_id else 'name:%s' % normalized_stem,
+                    'stat': stat,
+                    'cache_key': cache_key,
+                })
+        return candidates, found
 
-    def stage_file(self, deployment, source, manifest_ids):
-        file_name = source.name
-        normalized_stem = normalize_key(strip_extension(file_name, '.pro'))
-        song_id = manifest_ids.get(normalized_stem)
-        song_key = 'id:%s' % song_id if song_id else 'name:%s' % normalized_stem
-        stat = source.stat()
-        cache_key = '%s/%s' % (deployment, file_name)
+    def retire_orphaned_name_records(self, candidates):
+        """Drops a song first seen without a manifest once a manifest shows it is an older name of a known song."""
+        for candidate in candidates:
+            name_key = 'name:%s' % candidate['normalized_stem']
+            id_record = self.state.songs.get(candidate['song_key'])
+            orphan = self.state.songs.get(name_key)
+            if not candidate['song_id'] or id_record is None or orphan is None:
+                continue
+            if orphan['deployment'] > id_record['deployment']:
+                continue
+            self.state.remove(name_key)
+            pending = self.pending_path(orphan)
+            if pending.exists() and not self.state.owns_file_name(orphan['file_name']):
+                pending.unlink()
+            self.log.info('Retired %s from %s: it is an older name of %s' % (
+                orphan['file_name'], orphan['deployment'], id_record['file_name']))
+
+    def select_winners(self, candidates):
+        """Keeps the newest candidate per song and per title, so an older revision never reaches the pending folder."""
+        def newest(groups):
+            return {key: max(group, key=lambda item: (item['deployment'], item['file_name']))
+                    for key, group in groups.items()}
+
+        by_song = {}
+        for candidate in candidates:
+            by_song.setdefault(candidate['song_key'], []).append(candidate)
+        by_stem = {}
+        for candidate in newest(by_song).values():
+            by_stem.setdefault(candidate['normalized_stem'], []).append(candidate)
+        winners = newest(by_stem).values()
+        winner_keys = {candidate['cache_key'] for candidate in winners}
+        for candidate in candidates:
+            if candidate['cache_key'] not in winner_keys:
+                self.skip_superseded(candidate)
+        return sorted(winners, key=lambda item: (item['deployment'], item['file_name']))
+
+    def newest_known_deployment(self, candidate):
+        found_key, record = self.state.find_record(candidate['song_key'], candidate['normalized_stem'])
+        deployments = [owner['deployment'] for _, owner in self.state.owners(candidate['normalized_stem'], found_key)]
+        if record is not None:
+            deployments.append(record['deployment'])
+        return max(deployments) if deployments else None
+
+    def skip_superseded(self, candidate):
+        """Remembers an older revision; warns only when it arrived after a newer one was already staged."""
+        cache_key = candidate['cache_key']
+        if cache_key in self.state.scan_cache:
+            return
+        stat = candidate['stat']
+        self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': None}
+        newest = self.newest_known_deployment(candidate)
+        if newest is not None and candidate['deployment'] < newest:
+            self.log.warning('skipping %s from %s: deployment %s is newer' % (
+                candidate['file_name'], candidate['deployment'], newest))
+
+    def stage_file(self, candidate):
+        deployment = candidate['deployment']
+        source = candidate['source']
+        file_name = candidate['file_name']
+        normalized_stem = candidate['normalized_stem']
+        song_id = candidate['song_id']
+        song_key = candidate['song_key']
+        stat = candidate['stat']
+        cache_key = candidate['cache_key']
         cached = self.state.scan_cache.get(cache_key)
-        if stat.st_size == 0:
-            log_once(self.log, self.state, 'empty:%s' % cache_key,
-                     'skipping empty %s from %s; retrying next run' % (file_name, deployment))
-            return False
 
         found_key, record = self.state.find_record(song_key, normalized_stem)
         if record is not None and found_key != song_key and song_key.startswith('id:'):
@@ -400,6 +514,17 @@ class Syncer:
                         'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': record['sha256']}
                     return False
 
+        # Another song owns this title, and so the pending file name: only a newer deployment may take it over.
+        owners = self.state.owners(normalized_stem, song_key)
+        newer_owners = [owner for _, owner in owners if owner['deployment'] >= deployment]
+        if newer_owners:
+            if cached is None:
+                self.state.scan_cache[cache_key] = {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+                                                    'sha256': None}
+                self.log.warning('skipping %s from %s: another song with this title is in deployment %s' % (
+                    file_name, deployment, newer_owners[0]['deployment']))
+            return False
+
         snapshot = stable_snapshot(source, self.state.temp_dir)
         if snapshot is None:
             self.log.warning('%s from %s changed while copying; retrying next run' % (file_name, deployment))
@@ -414,6 +539,12 @@ class Syncer:
                 temp_path.unlink()
             raise
 
+        for owner_key, owner in owners:
+            owner.update({'status': 'retired', 'retired_at_ms': now_ms()})
+            if owner['file_name'] != file_name and self.pending_path(owner).exists():
+                self.pending_path(owner).unlink()
+            self.log.info('Retired %s from %s: %s from %s takes over its title' % (
+                owner['file_name'], owner['deployment'], file_name, deployment))
         if record is not None and record['file_name'] != file_name:
             previous_pending = self.pending_path(record)
             if previous_pending.exists():
@@ -613,13 +744,18 @@ def run_verify_only(args, log):
 def run_sync(args, log):
     out_dir = pathlib.Path(args.out_dir)
     state_dir = pathlib.Path(args.state_dir) if args.state_dir else default_state_dir(out_dir)
+    folders = [('out directory', out_dir), ('state directory', state_dir)]
     if not args.ack:
         source_dir = pathlib.Path(args.source_dir)
         if not source_dir.is_dir() or not os.access(str(source_dir), os.R_OK | os.X_OK):
             raise SyncError('source directory does not exist or is not readable: %s' % source_dir)
+        folders.insert(0, ('source directory', source_dir))
+    # Checked before anything is created: overlapping folders would stage into, or delete from, Google Drive
+    for index, (label, folder) in enumerate(folders):
+        for other_label, other in folders[index + 1:]:
+            if is_inside(folder, other) or is_inside(other, folder):
+                raise SyncError('%s and %s must not overlap: %s, %s' % (label, other_label, folder, other))
     check_writable_dir(out_dir, 'out directory')
-    if is_inside(state_dir, out_dir):
-        raise SyncError('state directory must not be inside the out directory: %s' % state_dir)
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
     except OSError as error:
@@ -631,6 +767,8 @@ def run_sync(args, log):
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, PermissionError):
+            if args.ack:
+                raise SyncError('another sync run is active; run --ack again in a moment')
             log.info('Skipped: another sync run is active')
             return 0
 

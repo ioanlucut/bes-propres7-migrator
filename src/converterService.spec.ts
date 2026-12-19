@@ -392,26 +392,29 @@ describe('converterService', () => {
     });
 
     it('regenerates every surviving song of a previously colliding output file name', () => {
-      const { newOrUpdatedSongs } = getSongDiffFromManifest(
-        {
-          updatedOn: '',
-          inventory: [
-            { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
-            { id: '2', fileName: 'Ingenunchiat (2).txt', contentHash: 'h2' },
-            { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
-          ],
-        },
-        {
-          updatedOn: '',
-          inventory: [
-            { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
-            { id: '2', fileName: 'Ingenunchiat.txt', contentHash: 'h2' },
-            { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
-          ],
-        },
-      );
+      const { newOrUpdatedSongs, toBeRemovedFileNames } =
+        getSongDiffFromManifest(
+          {
+            updatedOn: '',
+            inventory: [
+              { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
+              { id: '2', fileName: 'Ingenunchiat (2).txt', contentHash: 'h2' },
+              { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
+            ],
+          },
+          {
+            updatedOn: '',
+            inventory: [
+              { id: '1', fileName: 'Ingenunchiat.txt', contentHash: 'h1' },
+              { id: '2', fileName: 'Ingenunchiat.txt', contentHash: 'h2' },
+              { id: '3', fileName: 'Other.txt', contentHash: 'h3' },
+            ],
+          },
+        );
 
       expect(newOrUpdatedSongs.map(({ id }) => id).sort()).toEqual(['1', '2']);
+      // "Ingenunchiat.pro" is still written by song 1, so it must not be deleted
+      expect(toBeRemovedFileNames).toEqual([]);
     });
   });
 });

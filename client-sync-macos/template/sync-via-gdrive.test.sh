@@ -155,6 +155,30 @@ connection.commit()
 EOF
 }
 
+# wait_for_file <file> <pid>: waits up to 10 seconds for a background helper; fails fast when it died
+wait_for_file() {
+    local attempts=0
+    while [ ! -e "$1" ]; do
+        if ! kill -0 "$2" 2> /dev/null || [ "$attempts" -ge 100 ]; then
+            echo "FAIL - background helper did not create $1"
+            FAILURES=$((FAILURES + 1))
+            return 1
+        fi
+        sleep 0.1
+        attempts=$((attempts + 1))
+    done
+}
+
+state_has_key() {
+    "$PYTHON" -c 'import json, sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["songs"])' \
+        "$STATE/state.json" "$1"
+}
+
+state_field_by_key() {
+    "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["songs"][sys.argv[2]][sys.argv[3]])' \
+        "$STATE/state.json" "$1" "$2"
+}
+
 state_field() {
     "$PYTHON" - "$STATE/state.json" "$1" "$2" << 'EOF'
 import json, sys
@@ -212,9 +236,23 @@ fi
 
 state_inside_out_fails() {
     ! "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" --state-dir "$OUT/state" -l "$LOG" 2> /dev/null &&
-        log_has "must not be inside the out directory"
+        log_has "out directory and state directory must not overlap"
 }
 check "refuses a state folder inside the out folder" state_inside_out_fails
+
+# overlap_fails <description> <source> <out> <state>: the run fails and writes nothing into the folders
+overlap_fails() {
+    mkdir -p "$1" "$2"
+    printf 'drive' > "$1/keep.pro"
+    ! "$SYNC_SCRIPT" -s "$1" -o "$2" --state-dir "$3" -l "$LOG" 2> /dev/null &&
+        log_has "must not overlap" && test ! -e "$3" && test "$(cat "$1/keep.pro")" = "drive"
+}
+check "refuses an out folder inside the source folder" \
+    overlap_fails "$CASE_DIR/o1/source" "$CASE_DIR/o1/source/pending" "$CASE_DIR/o1/state"
+check "refuses a source folder inside the out folder" \
+    overlap_fails "$CASE_DIR/o2/pending/source" "$CASE_DIR/o2/pending" "$CASE_DIR/o2/state"
+check "refuses a state folder inside the source folder" \
+    overlap_fails "$CASE_DIR/o3/source" "$CASE_DIR/o3/pending" "$CASE_DIR/o3/source/state"
 
 broken_python_fails() {
     PYTHON_BIN="$CASE_DIR/no-python3" "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" 2> "$CASE_DIR/stderr.txt"
@@ -250,14 +288,17 @@ check "keeps a recoverable archive copy" test "$(cat "$DEFAULT_STATE/staged/$D2/
 check "puts the default state folder next to the pending folder" test -f "$DEFAULT_STATE/state.json"
 check "keeps only .pro files in the pending folder" test "$(find "$OUT" -mindepth 1 | wc -l | tr -d ' ')" -eq 3
 check "writes the run to the log file" test "$(count_log_lines "Script started")" -eq 1
-check "logs every staged song" test "$(count_log_lines "^Staged ")" -eq 4
+check "stages only the newest revision of each song" test "$(count_log_lines "^Staged ")" -eq 3
+check "never stages the older revision" test ! -e "$DEFAULT_STATE/staged/$D1/Shared song.pro"
 
+STATE_BEFORE=$(file_fingerprint "$DEFAULT_STATE/state.json")
 "$SYNC_SCRIPT" -s "$SOURCE" -o "$OUT" -l "$LOG" > /dev/null
 
+check "does not rewrite the state file when nothing changed" test "$(file_fingerprint "$DEFAULT_STATE/state.json")" = "$STATE_BEFORE"
 check "appends a second run instead of overwriting the log" test "$(count_log_lines "Script started")" -eq 2
 check "logs a finish line for every run" test "$(count_log_lines "Script finished")" -eq 2
 check "logs when nothing changed" test "$(count_log_lines "No new or updated .pro files to stage")" -eq 1
-check "does not stage unchanged songs again" test "$(count_log_lines "^Staged ")" -eq 4
+check "does not stage unchanged songs again" test "$(count_log_lines "^Staged ")" -eq 3
 
 new_case empty-source
 sync_run
@@ -281,6 +322,13 @@ deploy "zzz-not-a-date" "Song.pro" "zzz"
 sync_run
 check "ignores folders that are not deployment folders" test "$(cat "$OUT/Song.pro")" = "real"
 check "warns about ignored folders" log_has "ignoring folder \"backup\""
+
+new_case unpadded-folder
+deploy "2024-10-01-00:00:00" "Song.pro" "october"
+deploy "2024-9-01-00:00:00" "Song.pro" "september, unpadded"
+sync_run
+check "ignores deployment folders without zero-padded dates" test "$(cat "$OUT/Song.pro")" = "october"
+check "warns about the unpadded folder" log_has "ignoring folder \"2024-9-01-00:00:00\""
 
 new_case empty-file
 deploy "$D1" "Song.pro" ""
@@ -307,6 +355,43 @@ sync_run
 check "skips a late older revision of a renamed song" test ! -e "$OUT/Old name.pro"
 check "keeps the renamed song pending" test "$(cat "$OUT/New name.pro")" = "newer"
 
+new_case late-arrival-other-song
+deploy "$D2" "Song.pro" "song B" "B"
+sync_run
+deploy "$D1" "Song.pro" "song A" "A"
+sync_run
+check "never lets an older deployment of another song replace a pending file" test "$(cat "$OUT/Song.pro")" = "song B"
+check "warns about the older song with the same title" log_has "skipping Song.pro from $D1"
+check "does not record the older song" test "$(state_has_key id:A; echo $?)" -eq 1
+rm -rf "$SOURCE/$D2"
+sync_run
+check "keeps the newer song pending after its deployment folder left Google Drive" test "$(cat "$OUT/Song.pro")" = "song B"
+
+new_case newer-other-song
+deploy "$D1" "Song.pro" "song A" "A"
+sync_run
+deploy "$D2" "Song.pro" "song B" "B"
+sync_run
+check "stages a newer song that took over a title" test "$(cat "$OUT/Song.pro")" = "song B"
+check "retires the older owner of the title" test "$(state_field_by_key id:A status)" = "retired"
+rm "$OUT/Song.pro"
+sync_run
+check "restores only the new owner's file" test "$(cat "$OUT/Song.pro")" = "song B"
+
+new_case late-manifest
+deploy "$D2" "New.pro" "new name" "X"
+sync_run
+deploy "$D1" "Old.pro" "old name"
+sync_run
+check "stages a song without a manifest by its name" test -e "$OUT/Old.pro"
+deploy "$D1" "Old.pro" "old name" "X"
+sync_run
+check "retires the name record once a manifest maps it to a known song" test "$(state_has_key name:old; echo $?)" -eq 1
+check "removes the stale pending file" test ! -e "$OUT/Old.pro"
+check "keeps the newer pending file" test "$(cat "$OUT/New.pro")" = "new name"
+sync_run
+check "never restores the retired pending file" test ! -e "$OUT/Old.pro"
+
 new_case rename
 deploy "$D1" "Old name.pro" "v1" "SONG-ID"
 sync_run
@@ -328,18 +413,24 @@ mkdir -p "$STATE"
 "$PYTHON" -c '
 import fcntl, sys, time
 handle = open(sys.argv[1], "a")
-fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+# A shared lock: only an exclusive lock in the sync conflicts with it, so a shared-lock sync would fail this test
+fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
 open(sys.argv[2], "w").close()
 time.sleep(60)
 ' "$STATE/sync.lock" "$CASE_DIR/locked" &
 HOLDER_PID=$!
-while [ ! -e "$CASE_DIR/locked" ]; do sleep 0.1; done
+wait_for_file "$CASE_DIR/locked" "$HOLDER_PID"
 sync_run
 LOCKED_EXIT=$?
 check "exits successfully while another run holds the lock" test "$LOCKED_EXIT" -eq 0
 check "logs the skipped run" log_has "Skipped: another sync run is active"
 check "leaves the state untouched while locked" test ! -e "$STATE/state.json"
 check "stages nothing while locked" test ! -e "$OUT/Song.pro"
+ack_while_locked() {
+    ! "$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack Song 2> /dev/null &&
+        log_has "Error: another sync run is active"
+}
+check "fails --ack while another run holds the lock" ack_while_locked
 kill -9 "$HOLDER_PID" 2> /dev/null
 wait "$HOLDER_PID" 2> /dev/null
 HOLDER_PID=
@@ -479,6 +570,8 @@ sync_with_db
 db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
 sync_with_db
 check "verifies a song when its older revisions were never pending" test ! -e "$OUT/Song.pro"
+check "never publishes the older revision of the same run" test ! -e "$STATE/staged/$D1/Song.pro"
+check "never logs the older revision as staged" test "$(count_log_lines "^Staged Song.pro from $D1")" -eq 0
 
 new_case verify-cmd
 deploy "$D1" "Song.pro" "content"
@@ -541,7 +634,7 @@ open(sys.argv[3], "w").close()
 time.sleep(60)
 ' "$WAL_DB" "$LIBRARY/Song" "$CASE_DIR/written" &
 HOLDER_PID=$!
-while [ ! -e "$CASE_DIR/written" ]; do sleep 0.1; done
+wait_for_file "$CASE_DIR/written" "$HOLDER_PID"
 WAL_BEFORE=$(file_fingerprint "$WAL_DB")
 check "reads updates still in the WAL file" test "$(verify_only "$WAL_DB" "Song" 1000)" -eq 0
 check "leaves a WAL database file unchanged" test "$(file_fingerprint "$WAL_DB")" = "$WAL_BEFORE"
