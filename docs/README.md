@@ -8,6 +8,7 @@ Each page answers one kind of question. Start from what you are trying to do.
 | Write or fix a song file                                     | [Song format](song-format.md)                                                                         | Reference   |
 | Change the church-specific settings                          | [Configuration](configuration.md)                                                                     | Reference   |
 | Understand how a deploy decides what ships                   | [Architecture](architecture.md)                                                                       | Explanation |
+| Understand why Mac imports are manual and checked by UUID    | [ADR 0001](adr/0001-verify-imports-by-uuid.md)                                                        | Decision    |
 | Understand what a `.pro` file contains                       | [ProPresenter format](propresenter-format.md)                                                         | Explanation |
 | Set up remote deploys to Google Drive                        | [Google Drive setup](google-drive-setup.md)                                                           | How-to      |
 | Set up the presentation Mac                                  | [Presentation Mac sync](../client-sync-macos/README.md)                                               | How-to      |

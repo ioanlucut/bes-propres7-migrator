@@ -5,7 +5,7 @@ cd "$(dirname "$0")" || exit 1
 
 SYNC_DIR="$HOME/Documents/pp7/sync"
 LOG_DIR="$SYNC_DIR/log"
-# Songs waiting for the manual ProPresenter import (File → Import → File…, Replace)
+# Songs waiting for the manual ProPresenter import (File → Import → File…, overwrite)
 PENDING_DIR="$SYNC_DIR/pending"
 STATE_DIR="$SYNC_DIR/state"
 LIBRARY="Cantece (nu modifica manual)"

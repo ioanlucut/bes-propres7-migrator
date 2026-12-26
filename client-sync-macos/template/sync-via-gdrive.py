@@ -3,7 +3,7 @@
 
 The source (Google Drive) is never changed. Each run copies the newest version of every song into OUT_DIR, keeps an
 archive copy in STATE_DIR/staged/, and, when a ProPresenter 22 workspace database is configured, reads it (read-only)
-to remove a song from OUT_DIR once the operator has imported it into LIBRARY.
+to remove a song from OUT_DIR once LIBRARY holds the staged version of it.
 
 Python 3 standard library only; runs on the macOS system Python (3.9).
 """
@@ -16,7 +16,6 @@ import json
 import os
 import pathlib
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -32,18 +31,27 @@ DEPLOYMENT_PATTERN = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}:[0-9]{2}:[
 WORKSPACE_DB_GLOB = '*/DocumentStore/workspace-v1.sqlite3'
 STATE_VERSION = 1
 VERIFY_CMD_TIMEOUT_SECONDS = 60
+UUID_PATTERN = re.compile(rb'[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}')
+# The converter gives every slide, group and arrangement a new UUID on each conversion. An imported version holds
+# 94-100% of its file's UUIDs (snapshots are compressed, so a few are split); another version holds at most 5%,
+# because all songs share the UUID of the macro they trigger.
+MIN_UUID_SHARE = 0.5
+CLOSED_NOTICE = 'workspace:closed'
 
 VERIFIED = 'VERIFIED'
 DUPLICATE = 'DUPLICATE'
 OUTDATED = 'OUTDATED'
 MISSING = 'MISSING'
-AMBIGUOUS = 'AMBIGUOUS'
 REJECTED = 'REJECTED'
-EXIT_CODES = {VERIFIED: 0, DUPLICATE: 10, OUTDATED: 11, MISSING: 12, AMBIGUOUS: 13}
+EXIT_CODES = {VERIFIED: 0, DUPLICATE: 10, OUTDATED: 11, MISSING: 12}
 
 
 class SyncError(Exception):
     pass
+
+
+class WorkspaceClosed(Exception):
+    """ProPresenter is not running, so its database cannot be read; the check waits for the next run."""
 
 
 # --- Keys --------------------------------------------------------------------------------------------------------------
@@ -205,56 +213,79 @@ class Workspace:
 
     def __init__(self, db_path):
         self.db_path = db_path
+        if self.is_closed():
+            raise WorkspaceClosed()
         uri = db_path.resolve().as_uri() + '?mode=ro'
         self.connection = sqlite3.connect(uri, uri=True, timeout=2.0)
         self.connection.execute('PRAGMA busy_timeout = 2000')
         self.connection.execute('PRAGMA query_only = ON')
 
+    def is_closed(self):
+        """True for a WAL database without its -wal file: ProPresenter removes it on quit, and SQLite cannot open the
+        database read-only until ProPresenter creates it again."""
+        with open(str(self.db_path), 'rb') as handle:
+            header = handle.read(20)
+        return header[18:20] == b'\x02\x02' and not os.path.exists('%s-wal' % self.db_path)
+
     def close(self):
         self.connection.close()
 
     def find(self, library, stem):
-        """Returns (exact_row, numbered_duplicate_rows); a row is (core_path_key, updated_at_ms, sha256_hex)."""
+        """Returns (exact_row, numbered_copy_rows); a row is (core_path_key, updated_at_ms, snapshot)."""
         expected_key = normalize_key(library) + '/' + normalize_key(stem)
         with self.connection:
             self.connection.execute('BEGIN')
             exact = self.connection.execute(
-                'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams '
+                'SELECT core_path_key, updated_at_ms, snapshot FROM workspace_streams '
                 'WHERE %s AND core_path_key = ?' % self.PRESENTATION_FILTER,
                 (expected_key,),
             ).fetchone()
             # Every key starting with "<expected>-" sorts in ["<expected>-", "<expected>."), so the index serves it.
             candidates = self.connection.execute(
-                'SELECT core_path_key, updated_at_ms, hex(sha256) FROM workspace_streams '
+                'SELECT core_path_key, updated_at_ms, snapshot FROM workspace_streams '
                 'WHERE %s AND core_path_key >= ? AND core_path_key < ?' % self.PRESENTATION_FILTER,
                 (expected_key + '-', expected_key + '.'),
             ).fetchall()
-        duplicate_pattern = re.compile(re.escape(expected_key) + r'(?:-[0-9]+)+')
-        duplicates = [row for row in candidates if duplicate_pattern.fullmatch(row[0])]
-        return exact, duplicates
+        copy_pattern = re.compile(re.escape(expected_key) + r'(?:-[0-9]+)+')
+        return exact, [row for row in candidates if copy_pattern.fullmatch(row[0])]
+
+    def stems(self, library):
+        """Returns the normalized title of every presentation in the library."""
+        prefix = normalize_key(library) + '/'
+        rows = self.connection.execute(
+            'SELECT core_path_key FROM workspace_streams WHERE %s AND core_path_key >= ? AND core_path_key < ?'
+            % self.PRESENTATION_FILTER, (prefix, prefix[:-1] + '0'))  # '0' follows '/'
+        return {key[len(prefix):] for key, in rows}
 
 
-def classify(workspace, library, stem, staged_at_ms, baseline_updated_at_ms=None, baseline_sha256=None,
-             supersedes_unverified=False, known_stems=()):
-    """Returns (status, detail, workspace_updated_at_ms). VERIFIED means "no reason to keep it pending"."""
-    exact, duplicates = workspace.find(library, stem)
-    fresh_duplicates = [row for row in duplicates
-                        if row[1] >= staged_at_ms and row[0].rsplit('/', 1)[-1] not in known_stems]
-    if fresh_duplicates:
-        return DUPLICATE, 'ProPresenter created %s; import again with Replace and delete the numbered copies' % (
-            ', '.join('"%s"' % row[0] for row in fresh_duplicates)), None
+def uuids_in(content):
+    return {value.upper() for value in UUID_PATTERN.findall(content or b'')}
+
+
+def holds_version(snapshot, staged_uuids):
+    return len(staged_uuids & uuids_in(snapshot)) >= MIN_UUID_SHARE * len(staged_uuids)
+
+
+def classify(workspace, library, stem, staged_file, known_stems=()):
+    """Returns (status, detail, workspace_updated_at_ms). VERIFIED means the library title holds the staged version.
+
+    The time of the last save proves nothing: applying a theme saves every song in the library.
+    """
+    staged_uuids = uuids_in(staged_file.read_bytes())
+    if not staged_uuids:
+        return REJECTED, 'the staged file has no UUIDs to compare; check it in ProPresenter, then use --ack', None
+    exact, numbered = workspace.find(library, stem)
+    copies = [row for row in numbered if row[0].rsplit('/', 1)[-1] not in known_stems]
+    copy_names = ', '.join('"%s"' % row[0].rsplit('/', 1)[-1] for row in copies)
+    if exact is not None and holds_version(exact[2], staged_uuids):
+        return VERIFIED, 'numbered copies left to delete: %s' % copy_names if copies else '', exact[1]
+    if any(holds_version(row[2], staged_uuids) for row in copies):
+        return DUPLICATE, ('ProPresenter imported the new version as a numbered copy (%s), and the original title and '
+                           'its playlists still have the old one; keep the copy until the original is replaced'
+                           % copy_names), None
     if exact is None:
         return MISSING, 'not in library "%s"' % library, None
-    _, updated_at_ms, sha256 = exact
-    if updated_at_ms < staged_at_ms:
-        return OUTDATED, 'workspace_updated_at_ms=%d is older than staged_at_ms=%d' % (
-            updated_at_ms, staged_at_ms), updated_at_ms
-    if baseline_sha256 and sha256 == baseline_sha256 and updated_at_ms == baseline_updated_at_ms:
-        return OUTDATED, 'workspace row unchanged since staging', updated_at_ms
-    if supersedes_unverified:
-        return AMBIGUOUS, ('this revision replaced an earlier revision that was never verified, so the workspace may '
-                           'hold the earlier one; check it in ProPresenter, then run:'), updated_at_ms
-    return VERIFIED, '', updated_at_ms
+    return OUTDATED, 'the library still has another version', exact[1]
 
 
 # --- State -------------------------------------------------------------------------------------------------------------
@@ -281,10 +312,11 @@ class State:
             self.remember_manifest(newest, self.manifest_cache[newest])
             for deployment, inventory in self.manifest_cache.items():
                 self.manifest_cache[deployment] = {stem: song_id for song_id, stem in inventory.items()}
-        self.unverified_stems = set(data.get('unverified_stems', []))
         self.songs = data.get('songs', {})
         self.scan_cache = data.get('scan_cache', {})
         self.notices = set(data.get('notices', []))
+        self.old_titles = data.get('old_titles', [])
+        self.titles_by_deployment = {}  # {deployment: {song ID: title}}, read again on every run
         self.keys_by_stem = {}
         for key, record in self.songs.items():
             self.keys_by_stem.setdefault(record['normalized_stem'], set()).add(key)
@@ -301,7 +333,7 @@ class State:
             'out_dir': self.out_dir,
             'latest_manifest': self.latest_manifest,
             'manifest_cache': self.manifest_cache,
-            'unverified_stems': sorted(self.unverified_stems),
+            'old_titles': self.old_titles,
             'songs': self.songs,
             'scan_cache': self.scan_cache,
             'notices': sorted(self.notices),
@@ -360,11 +392,14 @@ def read_manifest_ids(deployment_dir, log, state):
         if not isinstance(inventory, list):
             raise ValueError('expected an inventory list')
         stems_by_id = {}
+        titles_by_id = {}
         for entry in inventory:
             song_id, file_name = entry['id'], entry['fileName']
             if not isinstance(song_id, str) or not song_id or not isinstance(file_name, str) or not file_name:
                 raise ValueError('expected a song ID and file name')
-            stems_by_id[song_id] = normalize_key(strip_extension(file_name, '.txt'))
+            titles_by_id[song_id] = strip_extension(file_name, '.txt')
+            stems_by_id[song_id] = normalize_key(titles_by_id[song_id])
+        state.titles_by_deployment[deployment] = titles_by_id
         state.remember_manifest(deployment, stems_by_id)
         return {stem: song_id for song_id, stem in stems_by_id.items()}
     except FileNotFoundError:
@@ -409,23 +444,19 @@ class Syncer:
         self.log = log
         self.state = state
         self.workspace = workspace
-        self.run_started_ms = now_ms()
         self.blocked_stems = set()
 
     def pending_path(self, record):
         return self.out_dir / record['file_name']
 
     def stage_all(self):
-        unverified_stems = self.state.unverified_stems | {
-            record['normalized_stem'] for record in self.state.songs.values() if self.is_unverified(record)
-        }
         self.resolve_duplicate_owners()
         candidates, found = self.discover()
         winners = self.select_winners(candidates)
         staged = 0
         for deployment in sorted({candidate['deployment'] for candidate in winners}):
             for candidate in winners:
-                if candidate['deployment'] == deployment and self.stage_file(candidate, unverified_stems):
+                if candidate['deployment'] == deployment and self.stage_file(candidate):
                     staged += 1
             self.state.save()
         # After staging, so an ID first seen in this run is known
@@ -433,7 +464,6 @@ class Syncer:
         for record in self.state.songs.values():
             if (record['status'] == 'staged' and record['normalized_stem'] not in self.blocked_stems
                     and self.deleted_in_latest_manifest(record)):
-                self.state.unverified_stems.add(record['normalized_stem'])
                 record.update({'status': 'retired', 'retired_at_ms': now_ms()})
                 self.remove_pending(record)
                 self.log.info('Retired %s: absent from %s' % (record['file_name'], self.latest_manifest_deployment))
@@ -551,15 +581,8 @@ class Syncer:
             self.log.warning('skipping %s from %s: deployment %s is newer' % (
                 candidate['file_name'], candidate['deployment'], newest))
 
-    def is_unverified(self, record):
-        """A record staged in an earlier run and not verified: the workspace may hold its revision."""
-        return record['status'] == 'staged' and (
-            record['staged_at_ms'] < self.run_started_ms or bool(record.get('supersedes_unverified')))
-
     def remove_pending(self, record, keep=None, except_keys=()):
         """Removes the pending file of a replaced record, unless it is `keep` (case-only rename) or still owned."""
-        if self.is_unverified(record):
-            self.state.unverified_stems.add(record['normalized_stem'])
         pending = self.pending_path(record)
         if not pending.exists():
             return
@@ -596,9 +619,7 @@ class Syncer:
                         continue
                     atomic_copy(archive, pending)
                     self.log.info('Restored %s to %s from %s' % (winner['file_name'], self.out_dir, archive))
-                winner['supersedes_unverified'] = bool(winner.get('supersedes_unverified')) or any(
-                    self.is_unverified(loser) for _, loser in losers)
-            for loser_key, loser in losers:
+            for _, loser in losers:
                 loser.update({'status': 'retired', 'retired_at_ms': now_ms()})
                 self.remove_pending(loser, pending, except_keys=())
                 self.log.warning('%s from %s and %s from %s owned one title; kept the newer one' % (
@@ -618,8 +639,6 @@ class Syncer:
             return song_key, record
         adopted = dict(orphan, song_key=song_key, song_id=candidate['song_id'])
         if record is not None and record['status'] != 'retired':
-            adopted['supersedes_unverified'] = bool(adopted.get('supersedes_unverified')) or self.is_unverified(
-                record)
             if record['file_name'] != adopted['file_name']:
                 self.remove_pending(record, self.pending_path(adopted), except_keys=(song_key, name_key))
         self.state.put(song_key, adopted, previous_key=name_key)
@@ -627,7 +646,7 @@ class Syncer:
             adopted['file_name'], adopted['deployment'], candidate['song_id']))
         return song_key, adopted
 
-    def stage_file(self, candidate, unverified_stems):
+    def stage_file(self, candidate):
         deployment = candidate['deployment']
         source = candidate['source']
         file_name = candidate['file_name']
@@ -692,8 +711,6 @@ class Syncer:
         atomic_copy(archive, target)
 
         # Only once the new file is published, let go of what it replaces
-        supersedes_unverified = (normalized_stem in unverified_stems
-                                 or any(self.is_unverified(item) for item in replaced))
         for _, owner in owners:
             owner.update({'status': 'retired', 'retired_at_ms': now_ms()})
             self.remove_pending(owner, target, except_keys=(song_key,))
@@ -702,8 +719,6 @@ class Syncer:
         if record is not None and record['file_name'] != file_name:
             self.remove_pending(record, target, except_keys=(song_key,))
 
-        self.state.unverified_stems.discard(normalized_stem)
-        baseline_updated_at_ms, baseline_sha256 = self.baseline(strip_extension(file_name, '.pro'))
         self.state.put(song_key, {
             'song_key': song_key,
             'song_id': song_id or (record or {}).get('song_id'),
@@ -718,26 +733,11 @@ class Syncer:
             'staged_at_ms': now_ms(),
             'verified_at_ms': None,
             'workspace_updated_at_ms': None,
-            'baseline_updated_at_ms': baseline_updated_at_ms,
-            'baseline_sha256': baseline_sha256,
-            'supersedes_unverified': supersedes_unverified,
             'last_status': None,
         })
         self.state.scan_cache[cache_key] = dict(fingerprint(stat), sha256=sha256)
         self.log.info('Staged %s from %s to %s' % (file_name, deployment, self.out_dir))
         return True
-
-    def baseline(self, stem):
-        if self.workspace is None:
-            return None, None
-        try:
-            exact, _ = self.workspace.find(self.library, stem)
-        except sqlite3.Error as error:
-            self.log.warning('could not read the workspace baseline for %s (%s)' % (stem, error))
-            return None, None
-        if exact is None:
-            return None, None
-        return exact[1], exact[2]
 
     def reconcile(self):
         pending_names = {normalize_key(record['file_name'])
@@ -764,39 +764,54 @@ class Syncer:
             if record['status'] != 'staged' or record['normalized_stem'] in self.blocked_stems:
                 continue
             stem = strip_extension(record['file_name'], '.pro')
-            status, detail, updated_at_ms = classify(
-                self.workspace, self.library, stem, record['staged_at_ms'], record.get('baseline_updated_at_ms'),
-                record.get('baseline_sha256'), record.get('supersedes_unverified', False), known_stems)
-            if status in (VERIFIED, AMBIGUOUS) and self.verify_cmd:
-                status, detail = self.run_verify_cmd(record, stem)
+            archive = self.state.archive_path(record)
+            if not archive.exists():
+                continue  # reconcile() has warned about it
+            status, detail, updated_at_ms = classify(self.workspace, self.library, stem, archive, known_stems)
+            if status == VERIFIED and self.verify_cmd:
+                accepted, reason = self.run_verify_cmd(record, stem)
+                if accepted != VERIFIED:
+                    status, detail = accepted, reason
             if status == VERIFIED:
                 record.update({
                     'status': 'verified',
                     'verified_at_ms': now_ms(),
                     'workspace_updated_at_ms': updated_at_ms,
-                    'supersedes_unverified': False,
                     'last_status': VERIFIED,
                 })
-                verified.append(record)
+                verified.append((record, detail))
             elif record.get('last_status') != status:
                 record['last_status'] = status
-                if status == AMBIGUOUS:
-                    command = [pathlib.Path(__file__).resolve().with_suffix('.sh'), '-o', self.state.out_dir,
-                               '--state-dir', self.state.path.parent.resolve(), '-l', pathlib.Path(self.log.path).resolve(),
-                               '--ack', record['file_name'], '--sha256', record['sha256'][:12],
-                               '--deployment', record['deployment']]
-                    detail += ' ' + ' '.join(shlex.quote(str(arg)) for arg in command)
                 message = '%s %s: %s' % (status, record['file_name'], detail)
-                if status in (DUPLICATE, AMBIGUOUS, REJECTED):
+                if status in (DUPLICATE, REJECTED):
                     self.log.warning(message)
                 else:
                     self.log.info('Pending: ' + message)
         # Save before unlinking: after a crash in between, reconcile() removes the leftover pending files.
         self.state.save()
-        for record in verified:
+        for record, detail in verified:
             unlink_pending(self.pending_path(record), record, self.state, self.log)
-            self.log.info('Verified: %s (workspace_updated_at_ms=%d)' % (record['file_name'],
-                                                                        record['workspace_updated_at_ms']))
+            self.log.info('Verified: %s (workspace_updated_at_ms=%d)%s' % (
+                record['file_name'], record['workspace_updated_at_ms'], '; ' + detail if detail else ''))
+
+    def report_old_titles(self):
+        """Logs the titles that a rename or a removal left in the library, whenever that list changes."""
+        latest_titles = self.state.titles_by_deployment.get(self.latest_manifest_deployment)
+        if latest_titles is None:
+            return
+        library_stems = self.workspace.stems(self.library)
+        old_titles = {}
+        for deployment in sorted(self.state.titles_by_deployment):
+            for song_id, title in self.state.titles_by_deployment[deployment].items():
+                stem = normalize_key(title)
+                if stem in library_stems and stem not in self.latest_manifest_stems:
+                    old_titles[stem] = [title, latest_titles.get(song_id)]
+        old_titles = [old_titles[stem] for stem in sorted(old_titles)]
+        for title, new_title in old_titles:
+            if [title, new_title] not in self.state.old_titles:
+                self.log.info('Old title: "%s" %s' % (
+                    title, 'is now "%s"' % new_title if new_title else 'was removed from the song library'))
+        self.state.old_titles = old_titles
 
     def run_verify_cmd(self, record, stem):
         command = [self.verify_cmd, str(self.state.archive_path(record)), str(self.workspace.db_path), self.library,
@@ -825,7 +840,7 @@ def acknowledge(state, out_dir, log, song, sha256, deployment):
     if ((sha256 is not None and (not sha256 or not record['sha256'].startswith(sha256.lower())))
             or (deployment is not None and deployment != record['deployment'])):
         raise SyncError('a newer revision was staged for %s; check it before acknowledging' % record['file_name'])
-    record.update({'status': 'verified', 'verified_at_ms': now_ms(), 'supersedes_unverified': False,
+    record.update({'status': 'verified', 'verified_at_ms': now_ms(),
                    'last_status': 'ACKNOWLEDGED'})
     state.save()
     unlink_pending(out_dir / record['file_name'], record, state, log)
@@ -865,9 +880,10 @@ def parse_args(argv):
     parser.add_argument('--sha256', help='with --ack: expected staged SHA-256 or prefix')
     parser.add_argument('--deployment', help='with --ack: expected deployment timestamp')
     parser.add_argument('--verify-only', action='store_true',
-                        help='check one song; exit 0 VERIFIED, 10 DUPLICATE, 11 OUTDATED, 12 MISSING, 1 error')
-    parser.add_argument('--song', help='with --verify-only: the song title (file name without .pro)')
-    parser.add_argument('--staged-at-ms', type=int, help='with --verify-only: when the song was staged')
+                        help='check one song; exit 0 VERIFIED, 10 DUPLICATE, 11 OUTDATED, 12 MISSING, '
+                             '1 error')
+    parser.add_argument('--song', help='with --verify-only: the song title (default: name of --pro-file)')
+    parser.add_argument('--pro-file', help='with --verify-only: the .pro file the library should hold')
     args = parser.parse_args(argv)
     if not args.ack and (args.sha256 is not None or args.deployment is not None):
         parser.error('--sha256 and --deployment require --ack')
@@ -931,18 +947,23 @@ def check_writable_dir(path, label):
 def run_verify_only(args, log):
     if args.verify_cmd is not None:
         raise SyncError('--verify-only cannot be combined with --verify-cmd')
-    if not args.song or args.staged_at_ms is None:
-        raise SyncError('--verify-only needs --song and --staged-at-ms')
+    if not args.pro_file or not os.path.isfile(args.pro_file):
+        raise SyncError('--verify-only needs an existing --pro-file')
     if not (args.workspace_db or args.workspaces_root):
         raise SyncError('--verify-only needs --workspace-db or --workspaces-root')
-    workspace = Workspace(resolve_workspace_db(args.workspace_db, args.workspaces_root))
     try:
-        status, detail, updated_at_ms = classify(workspace, args.library, args.song, args.staged_at_ms)
+        workspace = Workspace(resolve_workspace_db(args.workspace_db, args.workspaces_root))
+    except WorkspaceClosed:
+        raise SyncError('ProPresenter is closed; open it and try again')
+    pro_file = pathlib.Path(args.pro_file)
+    try:
+        status, detail, updated_at_ms = classify(
+            workspace, args.library, args.song or strip_extension(pro_file.name, '.pro'), pro_file)
     finally:
         workspace.close()
     suffix = ' (workspace_updated_at_ms=%d)' % updated_at_ms if updated_at_ms is not None else ''
     print('%s%s%s' % (status, suffix, (': ' + detail) if detail else ''))
-    return EXIT_CODES[status]
+    return EXIT_CODES.get(status, 1)
 
 
 def run_sync(args, log):
@@ -986,7 +1007,12 @@ def run_sync(args, log):
         if args.workspace_db or args.workspaces_root:
             try:
                 workspace = Workspace(resolve_workspace_db(args.workspace_db, args.workspaces_root))
-            except (SyncError, sqlite3.Error) as error:
+                state.notices.discard(CLOSED_NOTICE)
+            except WorkspaceClosed:
+                if CLOSED_NOTICE not in state.notices:
+                    state.notices.add(CLOSED_NOTICE)
+                    log.info('Waiting: ProPresenter is closed; imports are checked once it is open')
+            except (OSError, SyncError, sqlite3.Error) as error:
                 log.error('workspace verification skipped: %s' % error)
         syncer = Syncer(args, log, state, workspace)
         try:
@@ -1001,10 +1027,13 @@ def run_sync(args, log):
             if workspace is not None:
                 try:
                     syncer.verify_all()
+                    syncer.report_old_titles()
                     state.save()
                 except sqlite3.Error as error:
                     state.save()
-                    log.error('workspace verification failed: %s' % error)
+                    # ProPresenter may quit between opening the database and reading it; the next run waits
+                    if not workspace.is_closed():
+                        log.error('workspace verification failed: %s' % error)
         finally:
             if workspace is not None:
                 workspace.close()
