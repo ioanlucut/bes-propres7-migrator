@@ -1,13 +1,13 @@
 # Presentation Mac sync
 
-The last hop of the pipeline. The converter uploads each deployment to Google Drive as a timestamped folder of `.pro` files; Google Drive for desktop mirrors that folder onto the presentation Mac, and a cron job stages the newest version of every changed song into a pending folder every minute. ProPresenter 22 does not pick up files dropped into a library folder, so an operator imports the pending songs, and the next run reads the ProPresenter workspace database to clear every song that the import replaced.
+The last hop of the pipeline. The converter uploads each deployment to Google Drive as a timestamped folder of `.pro` files; Google Drive for desktop mirrors that folder onto the presentation Mac, and a cron job stages the newest version of every changed song into a pending folder every minute. ProPresenter 22 does not pick up files dropped into a library folder, so an operator imports the pending songs, and the next run reads the ProPresenter workspace database to clear every song whose new version is in the library. [ADR 0001](../docs/adr/0001-verify-imports-by-uuid.md) explains why the import is manual and how it is checked.
 
 ```
 My Drive/PP7 Generated songs/      ~/Documents/pp7/sync/pending/        ProPresenter 22
 ├── 2024-04-09-17:18:05/           ├── Song A.pro                       Cantece (nu modifica manual)
 │   ├── Song A.pro   ──────┐       └── Song B.pro  ← newest wins        ├── Song A
 │   ├── Song B.pro         ├─ copy ─▶      │                            └── Song B
-│   └── manifest.json      │               └── File → Import → File…, Replace ──▶
+│   └── manifest.json      │               └── File → Import → File…, overwrite ─▶
 └── 2024-04-10-08:02:11/   │
     └── Song B.pro   ──────┘       cleared once workspace-v1.sqlite3 shows the import
 ```
@@ -38,28 +38,30 @@ Each run appends to `~/Documents/pp7/sync/log/<YYYY-MM>-sync-log.txt`, so a new 
 
 ## Import the pending songs
 
-1. In ProPresenter, select the `Cantece (nu modifica manual)` library and choose File → Import → File….
-2. Select every `.pro` file in `~/Documents/pp7/sync/pending/` and import it. When ProPresenter asks about existing presentations, choose `Replace`.
-3. Within a minute, the sync logs `Verified: <song>.pro` and removes each imported song from `pending/`.
+Overwriting needs ProPresenter 22.2 or later. ProPresenter 22.1 always adds a numbered copy such as `<song>-1`, and playlists keep the old version. According to the [22.2 release notes](https://www.renewedvision.com/propresenter/download), an overwrite applies everywhere the song is used. Try it with one song that is in a playlist before you import many.
+
+1. Once per Mac: in ProPresenter's Import settings, turn off `Automatically keep presentations with the same name`.
+2. Select the `Cantece (nu modifica manual)` library and choose File → Import → File….
+3. Select every `.pro` file in `~/Documents/pp7/sync/pending/`, import it, and choose to overwrite the existing presentations.
+4. Within a minute, the sync logs `Verified: <song>.pro` and removes each imported song from `pending/`.
 
 A song stays in `pending/` while the log reports it as:
 
-| Status      | Meaning and fix                                                                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `MISSING`   | The library has no presentation with this title. Import it into `Cantece (nu modifica manual)`.                                                                          |
-| `OUTDATED`  | The presentation was not changed since the song was staged. Import it again with `Replace`.                                                                              |
-| `DUPLICATE` | ProPresenter created a numbered copy such as `<song>-1` or `<song>-1-1` instead of replacing. Delete the copies, then import again with `Replace`.                       |
-| `AMBIGUOUS` | A newer revision arrived before the older one was imported, so the workspace may hold the older one. Check the song in ProPresenter, then run the acknowledgement below. |
-| `REJECTED`  | `--verify-cmd` failed. Check the log for the reason, fix the problem, then run the sync again.                                                                           |
+| Status      | Meaning and fix                                                                                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MISSING`   | The library has no presentation with this title. Import it into `Cantece (nu modifica manual)`.                                                                                                 |
+| `OUTDATED`  | The library still has another version. Import the song and overwrite it.                                                                                                                        |
+| `DUPLICATE` | The new version is only in a numbered copy such as `<song>-1`; the original and its playlists have the old one. Import again and overwrite the original. Delete the copy only after `Verified`. |
+| `REJECTED`  | `--verify-cmd` failed, or the file has no UUIDs to compare. The log has the reason. Fix it, or check the song in ProPresenter and run the acknowledgement below.                                |
 
-After you check the song in ProPresenter, acknowledge it by title or ID. Copy the optional `--sha256` prefix and `--deployment` from the `AMBIGUOUS` log entry to avoid clearing a newer revision:
+After you check the song in ProPresenter, acknowledge it by title or ID. The optional `--sha256` prefix and `--deployment` avoid clearing a newer revision:
 
 ```bash
 ~/Documents/pp7/sync/sync-via-gdrive.sh -o ~/Documents/pp7/sync/pending --state-dir ~/Documents/pp7/sync/state \
   -l ~/Documents/pp7/sync/log/manual.txt --ack "<song title>" --sha256 "<prefix>" --deployment "<timestamp>"
 ```
 
-To check one song directly: `sync-via-gdrive.sh --verify-only --workspace-db <db> --song "<title>" --staged-at-ms 0`. It exits `0` for `VERIFIED`, `10` for `DUPLICATE`, `11` for `OUTDATED`, `12` for `MISSING`, and `1` on an error.
+To check one song directly: `sync-via-gdrive.sh --verify-only --workspace-db <db> --pro-file "<file>.pro"`. It exits `0` for `VERIFIED`, `10` for `DUPLICATE`, `11` for `OUTDATED`, `12` for `MISSING`, and `1` on an error.
 
 ## Behavior worth knowing
 
@@ -69,8 +71,10 @@ To check one song directly: `sync-via-gdrive.sh --verify-only --workspace-db <db
 
 - Verification is read-only. The sync opens `workspace-v1.sqlite3` with SQLite's read-only mode and reads only the `workspace_streams` table (`presentation_search` holds stale paths). It finds the only workspace under `~/Library/Application Support/RenewedVision/ProPresenter/Workspaces`; when there are several, it logs every candidate and verifies nothing until you set `PP7_WORKSPACE_DB` in `run_sync_every_minute.sh` to one of them. Titles match like ProPresenter does: Unicode-composed (NFC) and lowercase.
 
-- Verification proves that the library has the title, that it changed after the song was staged, and that no numbered copy appeared. It does not compare slide text. For a deeper check, pass `--verify-cmd <command>`: the sync calls it with the staged file, the database, the library and the title, and keeps the song pending unless it exits `0`.
+- Verification compares UUIDs. The converter gives every slide a new UUID on each conversion, so the library holds the staged version only when it contains that file's UUIDs. The time of the last save is not used, because applying a theme saves every song. Slide text is not compared, so a later edit in ProPresenter goes unnoticed. For a deeper check, pass `--verify-cmd <command>`: the sync calls it with the staged file, the database, the library and the title, and keeps the song pending unless it exits `0`.
+
+- While ProPresenter is closed, its database cannot be read. Songs are still staged; the sync logs `Waiting: ProPresenter is closed` once and checks the imports when it is open again.
 
 - Runs never overlap: a run that starts while another holds `state/sync.lock` logs `Skipped: another sync run is active` and exits. The lock is released when its run ends or is killed.
 
-- The latest full `manifest.json` removes deleted songs from `pending/`, even if that deployment has no `.pro` files. Library deletions are manual. When a song is removed or renamed upstream, the deployment's `songsToBeDeleted.json` lists the old `.txt` file names; delete the matching presentations from the library by hand. Automating this is deliberately left out, because a wrong match would remove a song from a live library.
+- The latest full `manifest.json` removes deleted songs from `pending/`, even if that deployment has no `.pro` files. Library deletions are manual. When a song is removed or renamed upstream, the deployment's `songsToBeDeleted.json` lists the old `.txt` file names. The sync log names every old title that is still in the library: `Old title: "<old>" is now "<new>"`, or `was removed from the song library`. Point playlists to the new song first, then delete the old presentation by hand. Automating this is deliberately left out, because a wrong match would remove a song from a live library.

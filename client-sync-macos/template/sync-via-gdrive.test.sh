@@ -63,10 +63,22 @@ sync_with_db() {
     sync_run --workspace-db "$DB" --library "$LIBRARY" "$@"
 }
 
+# verify_only <db> <title> <content of the .pro file>
 verify_only() {
-    "$SYNC_SCRIPT" --verify-only --workspace-db "$1" --library "$LIBRARY" --song "$2" --staged-at-ms "$3" \
+    printf '%s' "$3" > "$CASE_DIR/check.pro"
+    "$SYNC_SCRIPT" --verify-only --workspace-db "$1" --library "$LIBRARY" --song "$2" --pro-file "$CASE_DIR/check.pro" \
         > /dev/null 2>&1
     echo $?
+}
+
+# version <name>: the content of one converted version of a song. Like real files, each version has its own UUIDs and
+# shares one macro UUID with every other song.
+version() {
+    "$PYTHON" -c '
+import sys, uuid
+ids = ["3FFD01B7-104F-499F-AAC9-A13135006D0E"]
+ids += [str(uuid.uuid5(uuid.NAMESPACE_OID, "%s %d" % (sys.argv[1], index))).upper() for index in range(20)]
+print(sys.argv[1], *ids)' "$1"
 }
 
 # deploy <deployment> <file name> <content> [song id]: writes a .pro file, and a manifest entry when an ID is given
@@ -724,15 +736,20 @@ check "re-scans 2,000 unchanged songs in under 5 seconds (${ELAPSED_SECONDS}s)" 
 # --- 4. ProPresenter 22 workspace verification -------------------------------------------------------------------------
 
 section "ProPresenter 22 workspace verification"
+V1="$(version v1)"
+V2="$(version v2)"
 
 new_case verified
-deploy "$D1" "Song.pro" "content"
+deploy "$D1" "Song.pro" "$V2"
 db_create "$DB"
-db_put "$DB" "$LIBRARY/Song" 1000
+db_put "$DB" "$LIBRARY/Song" 1000 "$V1"
 sync_with_db
-check "keeps a song pending while the workspace row predates staging" test -e "$OUT/Song.pro"
+check "keeps a song pending while the library has another version" test -e "$OUT/Song.pro"
 check "logs the song as OUTDATED" log_has "Pending: OUTDATED Song.pro"
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)" "$V1 theme applied"
+sync_with_db
+check "keeps a song pending when the old version was only saved again" test -e "$OUT/Song.pro"
+db_put "$DB" "$LIBRARY/Song" 1000 "$V2 theme applied"
 sync_with_db
 check "removes a song from the pending folder once imported" test ! -e "$OUT/Song.pro"
 check "logs the workspace timestamp of the verified song" log_has "Verified: Song.pro (workspace_updated_at_ms="
@@ -741,183 +758,175 @@ check "records the song as verified" test "$(state_field Song.pro status)" = "ve
 sync_with_db
 check "does not stage a verified song again" test "$(count_log_lines "^Staged ")" -eq 1
 check "keeps the pending folder empty on re-runs" test "$(count_files "$OUT")" -eq 0
-
-new_case verified-leftover
-deploy "$D1" "Song.pro" "content"
-db_create "$DB"
-sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
-sync_with_db
 cp "$SOURCE/$D1/Song.pro" "$OUT/Song.pro"
 sync_with_db
 check "removes a leftover pending file of a verified song" test ! -e "$OUT/Song.pro"
 
-new_case changed-verification
+new_case uuid-share
+db_create "$DB"
+db_put "$DB" "$LIBRARY/Song" 1000 "$(echo "$V2" | cut -d ' ' -f 1-18)"
+check "accepts a snapshot in which a few UUIDs are unreadable" test "$(verify_only "$DB" Song "$V2")" -eq 0
+check "does not accept a song that only shares the macro UUID" test "$(verify_only "$DB" Song "$V1")" -eq 11
+check "refuses to judge a file without UUIDs" test "$(verify_only "$DB" Song "no ids")" -eq 1
+
+new_case no-uuids
 deploy "$D1" "Song.pro" "content"
+db_create "$DB"
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)" "content"
+sync_with_db
+check "keeps a file without UUIDs pending" test -e "$OUT/Song.pro"
+check "explains that a file without UUIDs needs --ack" log_has "Warning: REJECTED Song.pro"
+
+new_case changed-verification
+deploy "$D1" "Song.pro" "$V1"
 db_create "$DB"
 sync_with_db
 printf 'unrelated' > "$OUT/Song.pro"
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+db_put "$DB" "$LIBRARY/Song" 1000 "$V1"
 sync_with_db
 check "verification leaves unrelated bytes untouched" test "$(cat "$OUT/Song.pro")" = unrelated
 check "warns about the changed pending file on verification" log_has "Warning: keeping Song.pro"
 
-new_case unchanged-row
-deploy "$D1" "Song.pro" "content"
-db_create "$DB"
-db_put "$DB" "$LIBRARY/Song" 4102444800000 "same"
-sync_with_db
-check "keeps a song pending while its workspace row is unchanged since staging" test -e "$OUT/Song.pro"
-
 new_case missing
-deploy "$D1" "Song.pro" "content"
+deploy "$D1" "Song.pro" "$V1"
 db_create "$DB"
-db_put "$DB" "Cantece auto importate (nu modifica manual)/Song" 4102444800000
+db_put "$DB" "Cantece auto importate (nu modifica manual)/Song" 1000 "$V1"
 "$PYTHON" -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("INSERT INTO presentation_search VALUES (?)", (sys.argv[2],)); c.commit()' \
     "$DB" "$LIBRARY/Song"
 sync_with_db
 check "keeps a song pending while it is missing from the library" test -e "$OUT/Song.pro"
 check "logs the song as MISSING" log_has "Pending: MISSING Song.pro"
 check "returns MISSING for a song only in another library or in presentation_search" \
-    test "$(verify_only "$DB" "Song" 0)" -eq 12
+    test "$(verify_only "$DB" "Song" "$V1")" -eq 12
 
 new_case duplicate
 DUP_TITLE="Song (live) 100%_[x]"
-deploy "$D1" "$DUP_TITLE.pro" "content"
+deploy "$D1" "$DUP_TITLE.pro" "$V2"
 db_create "$DB"
-sync_with_db
-STAGED_AT=$(state_field "$DUP_TITLE.pro" staged_at_ms)
-db_put "$DB" "$LIBRARY/$DUP_TITLE" "$(now_ms)"
-db_put "$DB" "$LIBRARY/$DUP_TITLE-1" "$(now_ms)"
+db_put "$DB" "$LIBRARY/$DUP_TITLE" "$(now_ms)" "$V1"
+db_put "$DB" "$LIBRARY/$DUP_TITLE-1" "$(now_ms)" "$V2"
 sync_with_db
 check "keeps a song pending when ProPresenter made a numbered copy" test -e "$OUT/$DUP_TITLE.pro"
 check "logs the numbered copy" log_has "Warning: DUPLICATE $DUP_TITLE.pro"
-check "returns DUPLICATE for <title>-1 next to the exact row" test "$(verify_only "$DB" "$DUP_TITLE" "$STAGED_AT")" -eq 10
-check "ignores a numbered copy older than the staging" test "$(verify_only "$DB" "$DUP_TITLE" 4102444800000)" -eq 11
+check "returns DUPLICATE when only <title>-1 has the new version" test "$(verify_only "$DB" "$DUP_TITLE" "$V2")" -eq 10
+"$PYTHON" -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM workspace_streams WHERE core_path LIKE ?", ("%-1",)); c.commit()' "$DB"
+sync_with_db
+check "keeps the song pending when the numbered copy with the new version is deleted" \
+    test "$(state_field "$DUP_TITLE.pro" last_status)" = OUTDATED
+db_put "$DB" "$LIBRARY/$DUP_TITLE" 1000 "$V2"
+db_put "$DB" "$LIBRARY/$DUP_TITLE-1" 1000 "$V2"
+sync_with_db
+check "verifies an overwritten song next to its numbered copy" test ! -e "$OUT/$DUP_TITLE.pro"
+check "logs the numbered copy left to delete" log_has "numbered copies left to delete: \"song (live) 100%_[x]-1\""
 
 DUP_DB="$CASE_DIR/only-copy.sqlite3"
 db_create "$DUP_DB"
-db_put "$DUP_DB" "$LIBRARY/$DUP_TITLE-1-1" 2000
-check "returns DUPLICATE for <title>-1-1 without the exact row" test "$(verify_only "$DUP_DB" "$DUP_TITLE" 1000)" -eq 10
+db_put "$DUP_DB" "$LIBRARY/$DUP_TITLE-1-1" 2000 "$V2"
+check "returns DUPLICATE for <title>-1-1 without the exact row" test "$(verify_only "$DUP_DB" "$DUP_TITLE" "$V2")" -eq 10
 LIKE_DB="$CASE_DIR/like.sqlite3"
 db_create "$LIKE_DB"
-db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE" 2000
-db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE-live" 2000
-db_put "$LIKE_DB" "$LIBRARY/Song (live) 100X_[x]-1" 2000
-check "ignores titles that only look like numbered copies" test "$(verify_only "$LIKE_DB" "$DUP_TITLE" 1000)" -eq 0
+db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE" 2000 "$V1"
+db_put "$LIKE_DB" "$LIBRARY/$DUP_TITLE-live" 2000 "$V2"
+db_put "$LIKE_DB" "$LIBRARY/Song (live) 100X_[x]-1" 2000 "$V2"
+check "ignores titles that only look like numbered copies" test "$(verify_only "$LIKE_DB" "$DUP_TITLE" "$V2")" -eq 11
 
 new_case numbered-titles
-deploy "$D1" "Song.pro" "original" "X"
+deploy "$D1" "Song.pro" "$V1" "X"
 add_manifest_entry "$D1" "Song-2.pro" "Z"
-deploy "$D2" "Song-1.pro" "numbered"
+deploy "$D2" "Song-1.pro" "$V2"
 db_create "$DB"
+db_put "$DB" "$LIBRARY/Song" 1000 "$V1"
+db_put "$DB" "$LIBRARY/Song-1" 1000 "$V2"
+db_put "$DB" "$LIBRARY/Song-2" 1000 "other"
 sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
-db_put "$DB" "$LIBRARY/Song-1" "$(now_ms)"
-db_put "$DB" "$LIBRARY/Song-2" "$(now_ms)"
-sync_with_db
-check "ignores numbered titles in the inventory when checking for copies" test "$(state_field Song.pro last_status)" = VERIFIED
+check "ignores numbered titles in the inventory when checking for copies" \
+    test "$(count_log_lines "numbered copies left")" -eq 0
 check "verifies both imported songs" test "$(count_files "$OUT")" -eq 0
 
-new_case ambiguous
-deploy "$D1" "Song.pro" "revision A"
+new_case superseded
+deploy "$D1" "Song.pro" "$V1" "A"
 db_create "$DB"
 sync_with_db
-deploy "$D2" "Song.pro" "revision B"
+deploy "$D2" "Song.pro" "$V2" "B"
 sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)" "$V1"
 sync_with_db
-check "keeps a revision pending when it replaced an unverified one" test "$(cat "$OUT/Song.pro")" = "revision B"
-check "logs the song as AMBIGUOUS" log_has "Warning: AMBIGUOUS Song.pro"
-"$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack "Song" > /dev/null
-check "removes an acknowledged song from the pending folder" test ! -e "$OUT/Song.pro"
-check "logs the acknowledgement" log_has "Acknowledged: Song.pro"
-check "fails to acknowledge an unknown song" \
-    test "$(exit_code_of "$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack "Nope")" -eq 1
-
-new_case ambiguous-takeover
-deploy "$D1" "Song.pro" "song A" "A"
-db_create "$DB"
+check "tells the replaced version from the current one" test "$(state_field_by_key id:B last_status)" = OUTDATED
+db_put "$DB" "$LIBRARY/Song" "$(now_ms)" "$V2"
 sync_with_db
-deploy "$D2" "Song.pro" "song B" "B"
-sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
-sync_with_db
-check "keeps a song pending when it took the title of an unverified song" test "$(cat "$OUT/Song.pro")" = "song B"
-check "logs the takeover as AMBIGUOUS" log_has "Warning: AMBIGUOUS Song.pro"
-"$SYNC_SCRIPT" -o "$OUT" --state-dir "$STATE" -l "$LOG" --ack B > /dev/null
-check "clears the song once acknowledged" test ! -e "$OUT/Song.pro"
-
-new_case rename-and-transfer
-deploy "$D1" "Zulu.pro" "old" "X"
-db_create "$DB"
-sync_with_db
-deploy "$D2" "Alpha.pro" "renamed" "X"
-deploy "$D3" "Zulu.pro" "new" "Y"
-add_manifest_entry "$D3" "Alpha.pro" "X"
-sync_with_db
-db_put "$DB" "$LIBRARY/Zulu" "$(now_ms)"
-sync_with_db
-check "remembers the unverified title after its owner moves in the same run" test "$(state_field_by_key id:Y last_status)" = AMBIGUOUS
-check "keeps the new owner's revision pending" test -f "$OUT/Zulu.pro"
-
-new_case split-takeover
-deploy "$D1" "Song.pro" "old" "X"
-db_create "$DB"
-sync_with_db
-mkdir "$SOURCE/$D2"
-add_manifest_entry "$D2" "Song.pro" "Y"
-sync_with_db
-check "retires the old owner before the replacement arrives" test ! -e "$OUT/Song.pro"
-deploy "$D2" "Song.pro" "new"
-sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
-sync_with_db
-check "keeps a split-run title transfer ambiguous" test "$(state_field_by_key id:Y last_status)" = AMBIGUOUS
-check "consumes the saved unverified title" "$PYTHON" -c \
-    'import json, sys; assert not json.load(open(sys.argv[1]))["unverified_stems"]' "$STATE/state.json"
+check "verifies the current version without an acknowledgement" test ! -e "$OUT/Song.pro"
 
 new_case revision-ack
 deploy "$D1" "Song.pro" "A"
-db_create "$DB"
-sync_with_db
-deploy "$D2" "Song.pro" "B"
-sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
-sync_with_db
+sync_run
 OLD_HASH=$(state_field Song.pro sha256)
-check "logs the exact ambiguous revision to acknowledge" log_has "--ack Song.pro --sha256 ${OLD_HASH:0:12} --deployment $D2"
-deploy "$D3" "Song.pro" "C"
-sync_with_db
+deploy "$D2" "Song.pro" "B"
+sync_run
 NEW_HASH=$(state_field Song.pro sha256)
 check "refuses an acknowledgement for an old digest" test "$(exit_code_of sync_run --ack Song --sha256 "$OLD_HASH")" -eq 1
 check "explains why the acknowledgement is stale" log_has "newer revision"
-check "refuses an acknowledgement for an old deployment" test "$(exit_code_of sync_run --ack Song --deployment "$D2")" -eq 1
-check "keeps the newer revision pending" test "$(cat "$OUT/Song.pro")" = C
-check "accepts the matching digest prefix and deployment" sync_run --ack Song --sha256 "${NEW_HASH:0:12}" --deployment "$D3"
+check "refuses an acknowledgement for an old deployment" test "$(exit_code_of sync_run --ack Song --deployment "$D1")" -eq 1
+check "keeps the newer revision pending" test "$(cat "$OUT/Song.pro")" = B
+check "accepts the matching digest prefix and deployment" sync_run --ack Song --sha256 "${NEW_HASH:0:12}" --deployment "$D2"
 check "clears only the acknowledged revision" test ! -e "$OUT/Song.pro"
+check "logs the acknowledgement" log_has "Acknowledged: Song.pro"
+check "fails to acknowledge an unknown song" test "$(exit_code_of sync_run --ack "Nope")" -eq 1
 
 new_case same-run-revisions
-deploy "$D1" "Song.pro" "revision A"
-deploy "$D2" "Song.pro" "revision B"
-db_create "$DB"
-sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
-sync_with_db
-check "verifies a song when its older revisions were never pending" test ! -e "$OUT/Song.pro"
+deploy "$D1" "Song.pro" "$V1"
+deploy "$D2" "Song.pro" "$V2"
+sync_run
 check "never publishes the older revision of the same run" test ! -e "$STATE/staged/$D1"
 check "never logs the older revision as staged" test "$(count_log_lines "^Staged Song.pro from $D1")" -eq 0
 
-new_case verify-cmd
-deploy "$D1" "Song.pro" "content"
+new_case old-state
+deploy "$D1" "Song.pro" "$V1"
 db_create "$DB"
 sync_with_db
-db_put "$DB" "$LIBRARY/Song" "$(now_ms)"
+"$PYTHON" -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+data.pop("old_titles")
+data["unverified_stems"] = ["song"]
+for song in data["songs"].values():
+    song.update({"baseline_updated_at_ms": 1, "baseline_sha256": "AB", "supersedes_unverified": True})
+json.dump(data, open(sys.argv[1], "w"))
+' "$STATE/state.json"
+db_put "$DB" "$LIBRARY/Song" 1000 "$V1"
+sync_with_db
+check "continues from the state of the previous engine" test "$(state_field Song.pro status)" = verified
+
+new_case old-titles
+deploy "$D1" "Old name.pro" "$V1" "X"
+add_manifest_entry "$D1" "Removed.pro" "Y"
+add_manifest_entry "$D1" "Moved.pro" "Z"
+deploy "$D2" "New name.pro" "$V2" "X"
+add_manifest_entry "$D2" "Moved.pro" "NEW-ID"
+db_create "$DB"
+for TITLE in "Old name" "Removed" "Moved" "Typed by hand"; do
+    db_put "$DB" "$LIBRARY/$TITLE" 1000
+done
+sync_with_db
+sync_with_db
+check "logs the new name of a renamed song once" test "$(count_log_lines 'Old title: "Old name" is now "New name"')" -eq 1
+check "logs a removed song" log_has 'Old title: "Removed" was removed from the song library'
+check "ignores current titles and titles that were never in a manifest" test "$(count_log_lines "^Old title:")" -eq 2
+"$PYTHON" -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM workspace_streams WHERE core_path LIKE ?", ("%/Old name",)); c.commit()' "$DB"
+sync_with_db
+check "drops an old title once it is deleted from the library" "$PYTHON" -c \
+    'import json, sys; assert json.load(open(sys.argv[1]))["old_titles"] == [["Removed", None]]' "$STATE/state.json"
+
+new_case verify-cmd
+deploy "$D1" "Song.pro" "$V1"
+db_create "$DB"
+db_put "$DB" "$LIBRARY/Song" 1000 "$V1"
 printf '#!/bin/bash\necho "slides differ for $4"\nexit 3\n' > "$CASE_DIR/reject.sh"
 printf '#!/bin/bash\n[ -f "$1" ] && [ -f "$2" ] && [ "$4" = "Song" ]\n' > "$CASE_DIR/accept.sh"
 chmod +x "$CASE_DIR/reject.sh" "$CASE_DIR/accept.sh"
 check "rejects --verify-only with --verify-cmd" \
-    test "$(exit_code_of sync_with_db --verify-only --song Song --staged-at-ms 0 --verify-cmd "$CASE_DIR/reject.sh")" -eq 1
+    test "$(exit_code_of sync_with_db --verify-only --pro-file "$SOURCE/$D1/Song.pro" --verify-cmd "$CASE_DIR/reject.sh")" -eq 1
+check "takes the title from --pro-file by default" \
+    test "$(exit_code_of sync_with_db --verify-only --pro-file "$SOURCE/$D1/Song.pro")" -eq 0
 sync_with_db --verify-cmd "$CASE_DIR/reject.sh"
 check "keeps a song pending when --verify-cmd rejects it" test -e "$OUT/Song.pro"
 check "logs the --verify-cmd reason" log_has "verify-cmd exited 3: slides differ for Song"
@@ -928,24 +937,23 @@ new_case unicode
 NFD_TITLE=$(printf 'B- Doar Unul e vrednic s\xcc\xa6i biruitor')
 NFC_TITLE=$(printf 'B- Doar Unul e vrednic \xc8\x99i biruitor')
 db_create "$DB"
-db_put "$DB" "$LIBRARY/$NFD_TITLE" 2000
-db_put "$DB" "$LIBRARY/Masse" 2000
-check "verifies a Romanian NFD title" test "$(verify_only "$DB" "$NFD_TITLE" 1000)" -eq 0
-check "verifies the same Romanian title in NFC" test "$(verify_only "$DB" "$NFC_TITLE" 1000)" -eq 0
-check "verifies a title in another case" test "$(verify_only "$DB" "masse" 1000)" -eq 0
-check "keeps Maße apart from Masse" test "$(verify_only "$DB" "Maße" 1000)" -eq 12
-deploy "$D1" "$NFD_TITLE.pro" "content"
-sync_with_db
-db_put "$DB" "$LIBRARY/$NFC_TITLE" "$(now_ms)"
+db_put "$DB" "$LIBRARY/$NFD_TITLE" 2000 "$V1"
+db_put "$DB" "$LIBRARY/Masse" 2000 "$V1"
+check "verifies a Romanian NFD title" test "$(verify_only "$DB" "$NFD_TITLE" "$V1")" -eq 0
+check "verifies the same Romanian title in NFC" test "$(verify_only "$DB" "$NFC_TITLE" "$V1")" -eq 0
+check "verifies a title in another case" test "$(verify_only "$DB" "masse" "$V1")" -eq 0
+check "keeps Maße apart from Masse" test "$(verify_only "$DB" "Maße" "$V1")" -eq 12
+deploy "$D1" "$NFD_TITLE.pro" "$V1"
 sync_with_db
 check "clears a pending NFD song imported under its NFC title" test "$(count_files "$OUT")" -eq 0
 
 new_case workspaces-root
 ROOT="$CASE_DIR/Workspaces"
+printf '%s' "$V1" > "$CASE_DIR/Song.pro"
 db_create "$ROOT/one/DocumentStore/workspace-v1.sqlite3"
-db_put "$ROOT/one/DocumentStore/workspace-v1.sqlite3" "$LIBRARY/Song" 2000
+db_put "$ROOT/one/DocumentStore/workspace-v1.sqlite3" "$LIBRARY/Song" 2000 "$V1"
 root_verify() {
-    "$SYNC_SCRIPT" --verify-only --workspaces-root "$ROOT" --library "$LIBRARY" --song Song --staged-at-ms 1000 \
+    "$SYNC_SCRIPT" --verify-only --workspaces-root "$ROOT" --library "$LIBRARY" --pro-file "$CASE_DIR/Song.pro" \
         > /dev/null 2> "$CASE_DIR/stderr.txt"
     echo $?
 }
@@ -955,12 +963,12 @@ check "fails when several workspaces exist" test "$(root_verify)" -eq 1
 check "lists every workspace candidate" grep -q "one/DocumentStore.*two/DocumentStore" "$CASE_DIR/stderr.txt"
 EMPTY_ROOT="$CASE_DIR/EmptyWorkspaces"
 mkdir -p "$EMPTY_ROOT"
-check "fails when no workspace exists" test "$(exit_code_of "$SYNC_SCRIPT" --verify-only --workspaces-root "$EMPTY_ROOT" --song Song --staged-at-ms 0)" -eq 1
+check "fails when no workspace exists" test "$(exit_code_of "$SYNC_SCRIPT" --verify-only --workspaces-root "$EMPTY_ROOT" --pro-file "$CASE_DIR/Song.pro")" -eq 1
 
 new_case wal
 WAL_DB="$CASE_DIR/wal/workspace-v1.sqlite3"
 db_create "$WAL_DB" wal
-db_put "$WAL_DB" "$LIBRARY/Old" 2000
+db_put "$WAL_DB" "$LIBRARY/Old" 2000 "$V1"
 "$PYTHON" -c '
 import sqlite3, sys, time
 connection = sqlite3.connect(sys.argv[1])
@@ -973,24 +981,57 @@ time.sleep(60)
 HOLDER_PID=$!
 wait_for_file "$CASE_DIR/written" "$HOLDER_PID"
 WAL_BEFORE=$(file_fingerprint "$WAL_DB")
-check "reads updates still in the WAL file" test "$(verify_only "$WAL_DB" "Song" 1000)" -eq 0
+check "reads updates still in the WAL file" test "$(verify_only "$WAL_DB" "Song" "$V1")" -eq 0
 check "leaves a WAL database file unchanged" test "$(file_fingerprint "$WAL_DB")" = "$WAL_BEFORE"
 kill "$HOLDER_PID" 2> /dev/null
 wait "$HOLDER_PID" 2> /dev/null
 HOLDER_PID=
+
+new_case closed
+deploy "$D1" "Song.pro" "$V1"
+db_create "$DB" wal
+db_put "$DB" "$LIBRARY/Song" 1000 "$V1"
+# Quitting ProPresenter removes both files; Apple's SQLite may leave them behind
+rm -f "$DB-wal" "$DB-shm"
+sync_with_db
+check "succeeds while ProPresenter is closed" test $? -eq 0
+sync_with_db
+check "still stages songs while ProPresenter is closed" test -e "$OUT/Song.pro"
+check "logs the wait once" test "$(count_log_lines "^Waiting: ProPresenter is closed")" -eq 1
+check "logs no error while ProPresenter is closed" test "$(count_log_lines "^Error")" -eq 0
+check "creates no file next to a closed database" test "$(ls "$(dirname "$DB")")" = "workspace-v1.sqlite3"
+check "fails --verify-only while ProPresenter is closed" test "$(verify_only "$DB" Song "$V1")" -eq 1
+"$PYTHON" -c '
+import sqlite3, sys, time
+connection = sqlite3.connect(sys.argv[1])
+connection.execute("UPDATE workspace_streams SET updated_at_ms = 2000")
+connection.commit()
+open(sys.argv[2], "w").close()
+time.sleep(60)
+' "$DB" "$CASE_DIR/opened" &
+HOLDER_PID=$!
+wait_for_file "$CASE_DIR/opened" "$HOLDER_PID"
+sync_with_db
+check "checks the songs again once ProPresenter is open" test ! -e "$OUT/Song.pro"
+kill "$HOLDER_PID" 2> /dev/null
+wait "$HOLDER_PID" 2> /dev/null
+HOLDER_PID=
+rm -f "$DB-wal" "$DB-shm"
+sync_with_db
+check "logs the next wait again" test "$(count_log_lines "^Waiting: ProPresenter is closed")" -eq 2
 
 if [ "$IS_ROOT" = false ]; then
     new_case read-only
     RO_DIR="$CASE_DIR/Work #1 ?space"
     RO_DB="$RO_DIR/workspace-v1.sqlite3"
     db_create "$RO_DB"
-    db_put "$RO_DB" "$LIBRARY/Song" 2000
+    db_put "$RO_DB" "$LIBRARY/Song" 2000 "$V1"
     chmod 444 "$RO_DB"
     chmod 555 "$RO_DIR"
     RO_BEFORE="$(ls -A "$RO_DIR") $(file_fingerprint "$RO_DB")"
     check "verifies a read-only database in a read-only folder with # and ? in its path" \
-        test "$(verify_only "$RO_DB" "Song" 1000)" -eq 0
-    check "returns OUTDATED for a row older than the staging" test "$(verify_only "$RO_DB" "Song" 3000)" -eq 11
+        test "$(verify_only "$RO_DB" "Song" "$V1")" -eq 0
+    check "returns OUTDATED for another version" test "$(verify_only "$RO_DB" "Song" "$V2")" -eq 11
     check "creates no file next to the database" test "$(ls -A "$RO_DIR") $(file_fingerprint "$RO_DB")" = "$RO_BEFORE"
     chmod 755 "$RO_DIR"
 fi
@@ -1003,7 +1044,7 @@ INSTALL_DIR="$FAKE_HOME/Documents/pp7/sync"
 mkdir -p "$INSTALL_DIR" "$FAKE_HOME/My Drive/PP7 Generated songs/$D1"
 cp "$SYNC_SCRIPT" "$SCRIPT_DIR/sync-via-gdrive.py" "$INSTALL_DIR/"
 cp "$BES_WRAPPER" "$INSTALL_DIR/run_sync_every_minute.sh"
-printf 'content' > "$FAKE_HOME/My Drive/PP7 Generated songs/$D1/Song.pro"
+version v1 > "$FAKE_HOME/My Drive/PP7 Generated songs/$D1/Song.pro"
 FAKE_DB="$FAKE_HOME/Library/Application Support/RenewedVision/ProPresenter/Workspaces/ABC/DocumentStore/workspace-v1.sqlite3"
 db_create "$FAKE_DB"
 
