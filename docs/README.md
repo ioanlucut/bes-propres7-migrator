@@ -16,6 +16,8 @@ Each page answers one kind of question. Start from what you are trying to do.
 | Set up a Windows presentation PC                             | [Presentation PC sync (Windows)](../client-sync-windows/README.md)                                    | How-to      |
 | Switch the desk displays between ProPresenter and PowerPoint | [Display switch](../displays-switch/README.md)                                                        | How-to      |
 | Prove that a change keeps the output of every song           | [Corpus oracle](../corpus-oracle/README.md)                                                           | How-to      |
+| Prove that the JSON route can replace the text route         | [Interchange oracle](../interchange-oracle/README.md)                                                 | How-to      |
+| Rehearse, start or undo a switch to the JSON deploy          | [JSON deploy runbook](json-deploy-runbook.md)                                                         | How-to      |
 | Update the schema after a ProPresenter release               | [Regenerating the schema](propresenter-format.md#regenerating-the-schema-after-a-propresenter-update) | How-to      |
 
 ## Keeping the docs true

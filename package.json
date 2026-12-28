@@ -36,10 +36,11 @@
     "convert:local": "dotenv -e .env.local tsx runner.ts",
     "convert:remote": "dotenv -e .env.remote tsx runner.ts",
     "deploy": "tsx src/cli/deploy.ts",
-    "lint": "eslint src corpus-oracle mocks runner.ts runner.spec.ts index.ts jest.config.ts eslint.config.js",
+    "lint": "eslint src corpus-oracle interchange-oracle mocks runner.ts runner.spec.ts index.ts jest.config.ts eslint.config.js",
     "typecheck": "tsc --noEmit",
-    "format:check": "prettier --check src corpus-oracle \"mocks/**/*.ts\" \"docs/examples/**/*.json\" runner.ts runner.spec.ts index.ts jest.config.ts eslint.config.js \"**/*.md\" \".github/**/*.yml\"",
+    "format:check": "prettier --check src corpus-oracle interchange-oracle \"mocks/**/*.ts\" \"docs/examples/**/*.json\" runner.ts runner.spec.ts index.ts jest.config.ts eslint.config.js \"**/*.md\" \".github/**/*.yml\"",
     "test:corpus": "tsx corpus-oracle/run.ts",
+    "test:interchange": "tsx interchange-oracle/run.ts",
     "test:sync-script": "bash client-sync-macos/template/sync-via-gdrive.test.sh"
   },
   "dependencies": {
