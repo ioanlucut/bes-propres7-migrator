@@ -1,11 +1,12 @@
+import { jest } from '@jest/globals';
 import {
   assertUniqueOutputFileNames,
   findOutputFileNameCollisions,
   getPreviousDeploymentDirectory,
   getSongDiffFromManifest,
   transformManifestToHashMapForFasterRetrievals,
-} from './converterService';
-import { parseDateFromVersionedDir } from './core';
+} from './converterService.js';
+import { parseDateFromVersionedDir } from './core.js';
 
 jest
   .useFakeTimers()

@@ -1,12 +1,15 @@
 import fs from 'fs';
 import path from 'path';
-import { canHostNegativeControls, NEGATIVE_CONTROLS } from './negativeControls';
+import {
+  canHostNegativeControls,
+  NEGATIVE_CONTROLS,
+} from './negativeControls.js';
 import {
   InventoryRow,
   PresentationCodec,
   toProFileName,
   verifyBuild,
-} from './verifyBuild';
+} from './verifyBuild.js';
 
 export const EDITED_SONG_RTF_MISMATCH =
   'edited song: cues[].actions[].slide.presentation.baseSlide.elements[].element.text.rtfData: bytes differ';

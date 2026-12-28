@@ -1,4 +1,4 @@
-import { RTF_CONTENT_PLACEHOLDER, RTF_TEMPLATE } from './rtfTemplate';
+import { RTF_CONTENT_PLACEHOLDER, RTF_TEMPLATE } from './rtfTemplate.js';
 
 const encodeVerseContentToUnicodeRTFFormat = (verseContent: string) =>
   verseContent

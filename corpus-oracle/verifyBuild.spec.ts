@@ -1,15 +1,16 @@
+import { jest } from '@jest/globals';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
   createSongFileContent,
   deploymentConfigFixture,
-} from '../mocks/deployment';
-import { Presentation } from '../proto/presentation';
-import { convertSongsToPP7FormatLocally } from '../src/localConverterRunner';
-import { NEGATIVE_CONTROLS } from './negativeControls';
-import { verifyAllBuilds } from './verifyAllBuilds';
-import { getOnlyDeploymentDir, verifyBuild } from './verifyBuild';
+} from '../mocks/deployment.js';
+import { Presentation } from '../proto/presentation.js';
+import { convertSongsToPP7FormatLocally } from '../src/localConverterRunner.js';
+import { NEGATIVE_CONTROLS } from './negativeControls.js';
+import { verifyAllBuilds } from './verifyAllBuilds.js';
+import { getOnlyDeploymentDir, verifyBuild } from './verifyBuild.js';
 
 const INVENTORY = ['A', 'B', 'C'].map((id) => ({
   id,

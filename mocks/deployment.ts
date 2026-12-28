@@ -1,6 +1,6 @@
-import type { Font } from '../proto/font';
-import type { Presentation_CCLI } from '../proto/presentation';
-import type { Config } from '../src/proPresenter7SongConverter';
+import type { Font } from '../proto/font.js';
+import type { Presentation_CCLI } from '../proto/presentation.js';
+import type { Config } from '../src/proPresenter7SongConverter.js';
 
 export const deploymentConfigFixture: Config = {
   arrangementName: 'BES',

@@ -1,13 +1,13 @@
 import fs from 'fs';
 import path from 'path';
-import type { Presentation } from '../proto/presentation';
+import type { Presentation } from '../proto/presentation.js';
 import {
   addMismatch,
   checkPresentationUuids,
   comparePresentations,
   compareValues,
   Mismatches,
-} from './comparePresentations';
+} from './comparePresentations.js';
 
 export type PresentationCodec = Pick<typeof Presentation, 'decode' | 'encode'>;
 

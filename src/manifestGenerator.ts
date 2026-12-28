@@ -1,6 +1,6 @@
 import dotenv from 'dotenv';
-import { assertUniqueness } from './core';
-import { Song, SongManifest } from './types';
+import { assertUniqueness } from './core.js';
+import { Song, SongManifest } from './types.js';
 
 dotenv.config();
 
@@ -20,7 +20,7 @@ export const generateManifest = async (
           id,
           fileName,
           contentHash,
-        } as SongManifest),
+        }) as SongManifest,
     )
     .sort((a, b) => a.fileName.localeCompare(b.fileName));
 };

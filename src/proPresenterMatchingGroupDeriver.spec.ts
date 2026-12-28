@@ -1,4 +1,4 @@
-import { getMatchingGroup } from './proPresenterMatchingGroupDeriver';
+import { getMatchingGroup } from './proPresenterMatchingGroupDeriver.js';
 
 describe('proPresenterMatchingGroupDeriver', () => {
   it('should identify the labels correctly for `verse`', () => {

@@ -49,7 +49,7 @@ Since March 2023 the migrator has built the whole worship library of Biserica Em
 
 ## Quick start
 
-Requires Node.js 20 or newer.
+Requires Node.js 24 or newer.
 
 ```bash
 git clone https://github.com/ioanlucut/bes-propres7-migrator.git
@@ -122,7 +122,7 @@ docs/                guides, reference and explanations
 | `npm run convert:local`    | Converts a song folder into `out_temp_for_local/`                      |
 | `npm run convert:remote`   | Converts and uploads the changes to Google Drive                       |
 
-CI runs every check on each push and pull request, on Node 20 and 24.
+CI runs every check on each push and pull request, on Node 24.
 
 ## Documentation
 

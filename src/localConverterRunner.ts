@@ -2,21 +2,23 @@ import fs from 'fs';
 import fsExtra from 'fs-extra';
 import path from 'path';
 import assert from 'node:assert';
-import { isEmpty, isEqual, negate } from 'lodash';
-import { Config } from './proPresenter7SongConverter';
-import { DS_STORE_FILE, MANIFEST_FILE_NAME } from './constants';
+import lodash from 'lodash';
+import { Config } from './proPresenter7SongConverter.js';
+import { DS_STORE_FILE, MANIFEST_FILE_NAME } from './constants.js';
 import {
   logFileWithLinkInConsole,
   logProcessingFile,
   parseDateFromVersionedDir,
-} from './core';
-import { SongsInventoryManifest } from './types';
+} from './core.js';
+import { SongsInventoryManifest } from './types.js';
 import {
   getBasicDeploymentInfo,
   getConvertedAndWrittenToLocalOutDirSongs,
   getPreviousDeploymentDirectory,
   getSongDiffFromManifest,
-} from './converterService';
+} from './converterService.js';
+
+const { isEmpty, isEqual, negate } = lodash;
 
 const getPreviousLocalInventoryManifest = (
   deploymentDate: Date,

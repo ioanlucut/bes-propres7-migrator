@@ -1,28 +1,30 @@
 import fs from 'fs';
 import path from 'path';
-import { isEmpty, isEqual } from 'lodash';
+import lodash from 'lodash';
 import recursive from 'recursive-readdir';
-import { compileSong } from './compileSong';
-import { Config } from './proPresenter7SongConverter';
+import { compileSong } from './compileSong.js';
+import { Config } from './proPresenter7SongConverter.js';
 import {
   DS_STORE_FILE,
   MANIFEST_FILE_NAME,
   PRO_EXTENSION,
   SONGS_TO_BE_DELETED_FILE_NAME,
-} from './constants';
+} from './constants.js';
 import {
   getClosestVersionedDir,
   getVersionedDir,
   parseDateFromVersionedDir,
-} from './core';
+} from './core.js';
 import {
   ConvertedFileStats,
   DeployableSong,
   SongManifest,
   SongsInventoryManifest,
-} from './types';
-import { parseSong } from './songsParser';
-import { generateManifest } from './manifestGenerator';
+} from './types.js';
+import { parseSong } from './songsParser.js';
+import { generateManifest } from './manifestGenerator.js';
+
+const { isEmpty, isEqual } = lodash;
 
 const TXT_EXTENSION_END_REGEX = /\.txt$/i;
 

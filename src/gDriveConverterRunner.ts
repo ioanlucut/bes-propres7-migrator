@@ -1,21 +1,23 @@
 import fs from 'fs';
 import fsExtra from 'fs-extra';
 import assert from 'node:assert';
-import { isEmpty, isEqual } from 'lodash';
+import lodash from 'lodash';
 import chalk from 'chalk';
-import { Config } from './proPresenter7SongConverter';
-import { parseDateFromVersionedDir } from './core';
+import { Config } from './proPresenter7SongConverter.js';
+import { parseDateFromVersionedDir } from './core.js';
 import {
   getBasicDeploymentInfo,
   getConvertedAndWrittenToLocalOutDirSongs,
   getPreviousDeploymentDirectory,
   getSongDiffFromManifest,
-} from './converterService';
+} from './converterService.js';
 import {
   getExistingFoldersFromRoot,
   getPreviousManifestFileBy,
   uploadAssetsToGDrive,
-} from './gDriveService';
+} from './gDriveService.js';
+
+const { isEmpty, isEqual } = lodash;
 
 const getPreviousRemoteInventoryManifest = async (
   deploymentDate: Date,

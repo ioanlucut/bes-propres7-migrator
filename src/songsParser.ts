@@ -1,15 +1,17 @@
-import { difference, first, identity, isEmpty, pickBy, without } from 'lodash';
-import { Song, SongMeta, SongSection, Section } from './types';
-import { getMatchingGroup } from './proPresenterMatchingGroupDeriver';
-import { COMMA } from './constants';
+import lodash from 'lodash';
+import { Song, SongMeta, SongSection, Section } from './types.js';
+import { getMatchingGroup } from './proPresenterMatchingGroupDeriver.js';
+import { COMMA } from './constants.js';
 import {
   getCharWithMarkup,
   getCharWithoutMarkup,
   getMetaSectionsFromTitle,
   getSongInSectionTuples,
   getTitleBySections,
-} from './core';
-import { getMatchingSubGroupLabel } from './proPresenterMatchingSubGroupLabelDeriver';
+} from './core.js';
+import { getMatchingSubGroupLabel } from './proPresenterMatchingSubGroupLabelDeriver.js';
+
+const { difference, first, identity, isEmpty, pickBy, without } = lodash;
 
 export const parseSong = (songContent: string): Song => {
   const sectionTuples = getSongInSectionTuples(songContent);

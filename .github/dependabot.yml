@@ -1,0 +1,49 @@
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # The tested CommonJS majors. Later ones are ESM-only or change behavior.
+      - dependency-name: chalk
+        update-types:
+          - version-update:semver-major
+      - dependency-name: dotenv
+        update-types:
+          - version-update:semver-major
+      - dependency-name: p-map
+        update-types:
+          - version-update:semver-major
+      - dependency-name: uuid
+        update-types:
+          - version-update:semver-major
+      # They encode the `.pro` files together with the generated code in `proto/`.
+      - dependency-name: long
+        update-types:
+          - version-update:semver-major
+      - dependency-name: protobufjs
+        update-types:
+          - version-update:semver-major
+      - dependency-name: ts-proto
+        update-types:
+          - version-update:semver-major
+      # Follow the Node.js version in `engines`, and what the tools support.
+      - dependency-name: '@types/node'
+        update-types:
+          - version-update:semver-major
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

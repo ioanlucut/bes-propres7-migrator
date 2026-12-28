@@ -1,6 +1,8 @@
-import { SequenceChar } from './types';
-import { DOT, EMPTY_STRING, SLASH } from './constants';
-import { uniq } from 'lodash';
+import { SequenceChar } from './types.js';
+import { DOT, EMPTY_STRING, SLASH } from './constants.js';
+import lodash from 'lodash';
+
+const { uniq } = lodash;
 
 export const getMatchingSubGroupLabel = (
   songSectionIdentifier: string,

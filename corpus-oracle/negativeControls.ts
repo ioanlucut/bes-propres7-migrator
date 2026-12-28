@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import type { Presentation } from '../proto/presentation';
-import type { PresentationCodec } from './verifyBuild';
+import type { Presentation } from '../proto/presentation.js';
+import type { PresentationCodec } from './verifyBuild.js';
 
 type BuildFiles = {
   deploymentDir: string;

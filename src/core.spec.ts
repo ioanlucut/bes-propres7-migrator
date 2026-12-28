@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import {
   parseDateFromVersionedDir,
   getMetaSectionsFromTitle,
@@ -5,8 +6,8 @@ import {
   getTitleWithoutMeta,
   getVersionedDir,
   getClosestVersionedDir,
-} from './core';
-import { SIMPLE_SONG_MOCK_FILE_CONTENT } from '../mocks';
+} from './core.js';
+import { SIMPLE_SONG_MOCK_FILE_CONTENT } from '../mocks/index.js';
 
 jest
   .useFakeTimers()

@@ -1,5 +1,5 @@
-import { SectionGroupCategory } from './types';
-import { EMPTY_SPACE } from './constants';
+import { SectionGroupCategory } from './types.js';
+import { EMPTY_SPACE } from './constants.js';
 import {
   getBridgeRegex,
   getChorusRegex,
@@ -7,7 +7,7 @@ import {
   getPrechorusRegex,
   getRecitalRegex,
   getVerseRegex,
-} from './core';
+} from './core.js';
 
 export const getMatchingGroup = (songSectionIdentifier: string) => {
   const maybeVerse = getVerseRegex().exec(songSectionIdentifier);
