@@ -27,6 +27,7 @@ import {
 import {
   getExistingFoldersFromRoot,
   getPreviousManifestFileBy,
+  type OpenFile,
   uploadAssetsToGDrive,
 } from './gDriveService.js';
 import { generateManifest } from './manifestGenerator.js';
@@ -49,6 +50,8 @@ export type GDriveTarget = {
   /** Called once per release, right before its first Drive request. */
   getClient: () => drive_v3.Drive;
   rootFolderId: string;
+  /** Opens a staged file for its upload, by default as a file stream. */
+  openFile?: OpenFile;
 };
 
 const isPlainFileName = (fileName: string) =>
@@ -221,7 +224,7 @@ export const releaseSongsToGDrive = async ({
   force,
   log = console.log,
 }: ReleaseInput & { gDrive: GDriveTarget; force: boolean }) => {
-  const { rootFolderId } = gDrive;
+  const { rootFolderId, openFile } = gDrive;
   const manifest = await createManifest(songs, getVersionedDir(startedAt));
   const { versionedDir, deploymentDate, stagingDir, manifestFilePath } =
     stageManifest(manifest, baseLocalDir);
@@ -248,6 +251,7 @@ export const releaseSongsToGDrive = async ({
       manifestFilePath,
       undefined,
       log,
+      openFile,
     );
 
     return;
@@ -298,5 +302,6 @@ export const releaseSongsToGDrive = async ({
     manifestFilePath,
     obsoleteSongsFilePath,
     log,
+    openFile,
   );
 };

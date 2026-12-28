@@ -70,6 +70,7 @@ releaseSongs
 - Songs must already be parsed and valid. Only missing or duplicate IDs, names with a path and colliding output names are checked here.
 - `log` receives every message and is `console.log` by default. The messages hold song names, IDs and hashes, so the deploy command discards them.
 - `getClient` is called once per Drive release, after validation and staging.
+- `openFile` opens each staged file for its upload and is a file stream by default. The Drive client does not handle stream errors, so a missing file ends the process; the deploy command passes `openFileInMemory`, which rejects the release instead.
 - Drive releases also stage their files in `baseLocalDir`. An upload is not atomic and is not retried, so a failure can leave a partial Drive folder.
 
 ## Deploys are folders

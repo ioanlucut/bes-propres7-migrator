@@ -1,35 +1,42 @@
 import { InputError } from '../input/validation.js';
 
 const HTTP_STATUS = /^[1-5]\d{2}$/;
-const SYSTEM_ERROR_CODE = /^E[A-Z]+$/;
+// A fixed list, because a Drive response can set the code of its error.
+const SYSTEM_ERROR_CODES = [
+  'EACCES',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'EISDIR',
+  'EMFILE',
+  'ENETUNREACH',
+  'ENOENT',
+  'ENOSPC',
+  'ENOTDIR',
+  'ENOTFOUND',
+  'EPERM',
+  'EPIPE',
+  'EROFS',
+  'ETIMEDOUT',
+];
 
-const getSafeCause = ({ status, code }: { status?: unknown; code?: unknown }) =>
-  [status, code]
-    .map(String)
-    .find(
-      (value) => HTTP_STATUS.test(value) || SYSTEM_ERROR_CODE.test(value),
-    ) ?? 'unknown cause';
+const isSafeCause = (value: unknown) =>
+  (typeof value === 'number' && HTTP_STATUS.test(String(value))) ||
+  (typeof value === 'string' &&
+    (HTTP_STATUS.test(value) || SYSTEM_ERROR_CODES.includes(value)));
 
 /**
  * Describes an error without song data or credentials. Errors of a release can
- * quote a manifest, a path or a Drive request, so only their code is kept.
+ * quote a manifest, a path or a Drive request, so only a known code is kept.
  */
 export const toSafeErrorMessage = (error: unknown) => {
   if (error instanceof InputError) {
     return error.message;
   }
 
-  const { status, code, message } = Object(error);
+  const { status, code } = Object(error);
+  const cause = [status, code].find(isSafeCause) ?? 'unknown cause';
 
-  // This one names only options of the command.
-  if (code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE') {
-    return String(message);
-  }
-  if (String(code).startsWith('ERR_PARSE_ARGS_')) {
-    return 'An option is unknown or an argument has no option. See docs/deploy-command.md.';
-  }
-  return `The release failed (${getSafeCause({
-    status,
-    code,
-  })}). Details are withheld because they can hold private data. Check --out-dir and, for --target gdrive, the credentials, the root folder and whether a partial folder was uploaded.`;
+  return `The release failed (${cause}). Details are withheld because they can hold private data. Check --out-dir and, for --target gdrive, the credentials, the root folder and whether a partial folder was uploaded.`;
 };

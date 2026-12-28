@@ -4,6 +4,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { PassThrough } from 'stream';
 import {
   EXAMPLE_BUNDLE_PATH,
   EXAMPLE_CONFIG_PATH,
@@ -42,6 +43,8 @@ describe('runDeploy', () => {
   let tempDir: string;
   let outDir: string;
   let uploads: { name: string; parent: string }[];
+  let uploadedContent: Map<string, Buffer>;
+  let afterFolderCreated: () => void;
   let mockListFiles: jest.Mock<() => Promise<unknown>>;
   let mockCreateDriveClient: jest.Mock<typeof createGDriveClient>;
 
@@ -87,6 +90,8 @@ describe('runDeploy', () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp7-deploy-'));
     outDir = path.join(tempDir, 'out');
     uploads = [];
+    uploadedContent = new Map();
+    afterFolderCreated = () => undefined;
     previousManifest = { data: undefined };
     mockListFiles = jest
       .fn<() => Promise<unknown>>()
@@ -96,8 +101,17 @@ describe('runDeploy', () => {
         ({
           files: {
             create: async ({ requestBody, media }: CreateRequest) => {
-              await media.body?.toArray();
               const { name, parents } = requestBody;
+              if (media.body) {
+                // Like the real client, without a listener for source errors.
+                const received = media.body.pipe(new PassThrough());
+                uploadedContent.set(
+                  name,
+                  Buffer.concat(await received.toArray()),
+                );
+              } else {
+                afterFolderCreated();
+              }
               uploads.push({ name, parent: parents[0] });
               return { data: { id: 'NEW_FOLDER_ID', name } };
             },
@@ -249,6 +263,24 @@ describe('runDeploy', () => {
       );
     });
 
+    it('uploads the staged bytes, with the songs after both lists', async () => {
+      previousManifest = mockPreviousRelease([]);
+
+      await deploy(toArgs({ target: 'gdrive' }), REMOTE_ENV);
+
+      expect(uploads.slice(0, 3).map(({ name }) => name)).toEqual([
+        DEPLOYMENT_DIR,
+        'manifest.json',
+        'songsToBeDeleted.json',
+      ]);
+      expect([...uploadedContent.keys()].sort()).toEqual(listStaging());
+      uploadedContent.forEach((content, name) => {
+        expect(content).toEqual(
+          fs.readFileSync(path.join(outDir, DEPLOYMENT_DIR, name)),
+        );
+      });
+    });
+
     it('fails when Drive fails', async () => {
       mockListFiles.mockRejectedValue(new Error('ANY_DRIVE_ERROR'));
 
@@ -313,9 +345,9 @@ describe('runDeploy', () => {
       [
         'an unknown flag',
         () => [...toArgs(), '--dry-run'],
-        /Unknown option '--dry-run'/,
+        /An option is unknown/,
       ],
-      ['a positional', () => [...toArgs(), 'gdrive'], /positional/],
+      ['a positional', () => [...toArgs(), 'gdrive'], /argument has no option/],
       [
         'a repeated flag',
         () => [...toArgs(), '--target', 'gdrive'],
@@ -503,7 +535,15 @@ describe('runDeploy', () => {
       [{ status: 403 }, '403'],
       [{ code: '404' }, '404'],
       [{ code: 'ECONNRESET' }, 'ECONNRESET'],
+      [{ code: 'ENOTFOUND' }, 'ENOTFOUND'],
       [{ code: 'SECRET_LEAKED' }, 'unknown cause'],
+      [{ code: 'ESECRET' }, 'unknown cause'],
+      [{ code: ['ESECRET'] }, 'unknown cause'],
+      [{ code: ['ECONNRESET'] }, 'unknown cause'],
+      [{ status: [403] }, 'unknown cause'],
+      [{ status: 40312345 }, 'unknown cause'],
+      [{ code: 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE' }, 'unknown cause'],
+      [{ code: 'ERR_PARSE_ARGS_UNKNOWN_OPTION' }, 'unknown cause'],
       [{}, 'unknown cause'],
     ])('reports a Drive failure with %j only as %s', async (details, cause) => {
       mockListFiles.mockRejectedValue(
@@ -520,6 +560,30 @@ describe('runDeploy', () => {
       expect(text).toContain(`The release failed (${cause}).`);
       expect(text).not.toMatch(LEAK);
     });
+
+    // An unhandled stream error would fail the test and crash the command.
+    it.each([
+      'manifest.json',
+      'songsToBeDeleted.json',
+      'Secret changed name.pro',
+    ])(
+      'reports that the staged %s is missing without its path',
+      async (name) => {
+        previousManifest = mockPreviousRelease(PREVIOUS_MANIFEST.inventory);
+        afterFolderCreated = () =>
+          fs.rmSync(path.join(outDir, DEPLOYMENT_DIR, name));
+
+        const text = await deployAndReport(
+          toArgs({ target: 'gdrive', input }),
+          REMOTE_ENV,
+        );
+
+        expect(text).toContain('The release failed (ENOENT).');
+        expect(text).not.toMatch(LEAK);
+        expect(text).not.toContain(outDir);
+        expect(uploadedContent.has(name)).toBe(false);
+      },
+    );
 
     it.each<[string, () => string[], string]>([
       [

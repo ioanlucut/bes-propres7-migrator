@@ -3,6 +3,7 @@ import path from 'path';
 import { parseArgs } from 'util';
 import { getVersionedDir } from '../core.js';
 import type { createGDriveClient } from '../gDriveClient.js';
+import { openFileInMemory } from '../gDriveService.js';
 import { parsePresentationConfig } from '../input/presentationConfig.js';
 import { parseSongBundle } from '../input/songBundle.js';
 import { assertInput, InputError } from '../input/validation.js';
@@ -28,18 +29,33 @@ const toRequiredValue = (values: string[] | undefined, flag: string) => {
   return value as string;
 };
 
+const parseFlags = (args: string[]) => {
+  try {
+    // `multiple` makes a repeated flag visible instead of keeping the last one.
+    return parseArgs({
+      args,
+      options: {
+        input: { type: 'string', multiple: true },
+        config: { type: 'string', multiple: true },
+        'out-dir': { type: 'string', multiple: true },
+        target: { type: 'string', multiple: true },
+        'force-all': { type: 'boolean', multiple: true },
+      },
+    }).values;
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+
+    throw new InputError(
+      // This message names only the options above, others quote the argument.
+      code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE'
+        ? message
+        : 'An option is unknown or an argument has no option. See docs/deploy-command.md.',
+    );
+  }
+};
+
 const parseOptions = (args: string[]) => {
-  // `multiple` makes a repeated flag visible instead of keeping the last one.
-  const { values } = parseArgs({
-    args,
-    options: {
-      input: { type: 'string', multiple: true },
-      config: { type: 'string', multiple: true },
-      'out-dir': { type: 'string', multiple: true },
-      target: { type: 'string', multiple: true },
-      'force-all': { type: 'boolean', multiple: true },
-    },
-  });
+  const values = parseFlags(args);
   const inputPath = toRequiredValue(values.input, '--input');
   const configPath = toRequiredValue(values.config, '--config');
   const outDir = toRequiredValue(values['out-dir'], '--out-dir');
@@ -172,7 +188,11 @@ export const runDeploy = async ({
     const { rootFolderId, credentials } = gDriveSettings;
     await releaseSongsToGDrive({
       ...release,
-      gDrive: { getClient: () => createDriveClient(credentials), rootFolderId },
+      gDrive: {
+        getClient: () => createDriveClient(credentials),
+        rootFolderId,
+        openFile: openFileInMemory,
+      },
       force,
     });
   } else {
