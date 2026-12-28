@@ -17,11 +17,18 @@ const { filter, first, includes, last, parseInt, size, trim, uniq } = lodash;
 
 const MISSING_SEQUENCE_NUMBER = 1;
 
-export const logFileWithLinkInConsole = (filePath: string) =>
-  console.log(`at ${filePath}:1:1`);
+export const logFileWithLinkInConsole = (
+  filePath: string,
+  log: Log = console.log,
+) => log(`at ${filePath}:1:1`);
 
-export const logProcessingFile = (fileName: string, workType: string) =>
-  console.log(chalk.cyan(`Processing (${workType}): "${fileName}".`));
+export type Log = (message: string) => void;
+
+export const logProcessingFile = (
+  fileName: string,
+  workType: string,
+  log: Log = console.log,
+) => log(chalk.cyan(`Processing (${workType}): "${fileName}".`));
 
 export const getTitleBySections = (rawTitleContent: string) =>
   rawTitleContent

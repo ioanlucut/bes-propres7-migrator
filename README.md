@@ -111,16 +111,17 @@ docs/                guides, reference and explanations
 
 ## Development
 
-| Command                    | What it does                                                           |
-| -------------------------- | ---------------------------------------------------------------------- |
-| `npm test`                 | Jest unit, integration and documentation tests (watch mode outside CI) |
-| `npm run lint`             | ESLint                                                                 |
-| `npm run typecheck`        | TypeScript, including the generated protobuf code                      |
-| `npm run format:check`     | Prettier                                                               |
-| `npm run test:sync-script` | Tests the presentation Mac sync script against throwaway folders       |
-| `npm run test:corpus`      | [Checks a full-library build](corpus-oracle/) against the last one     |
-| `npm run convert:local`    | Converts a song folder into `out_temp_for_local/`                      |
-| `npm run convert:remote`   | Converts and uploads the changes to Google Drive                       |
+| Command                    | What it does                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------- |
+| `npm test`                 | Jest unit, integration and documentation tests (watch mode outside CI)                |
+| `npm run lint`             | ESLint                                                                                |
+| `npm run typecheck`        | TypeScript, including the generated protobuf code                                     |
+| `npm run format:check`     | Prettier                                                                              |
+| `npm run test:sync-script` | Tests the presentation Mac sync script against throwaway folders                      |
+| `npm run test:corpus`      | [Checks a full-library build](corpus-oracle/) against the last one                    |
+| `npm run convert:local`    | Converts a song folder into `out_temp_for_local/`                                     |
+| `npm run convert:remote`   | Converts and uploads the changes to Google Drive                                      |
+| `npm run deploy`           | [Releases a JSON song bundle](docs/deploy-command.md) with the settings of any church |
 
 CI runs every check on each push and pull request, on Node 24.
 
@@ -131,11 +132,12 @@ Start at the [documentation index](docs/README.md). The most useful pages:
 - [Architecture](docs/architecture.md): the pipeline, the deploy lifecycle and how the manifest diff decides what ships.
 - [Song format](docs/song-format.md): every section code and the rules that fail a deploy.
 - [Configuration](docs/configuration.md): the `Config` object and environment variables.
+- [Deploy command](docs/deploy-command.md): the JSON song bundle and presentation config for other churches.
 - [ProPresenter format](docs/propresenter-format.md): how a song maps onto ProPresenter's protobuf model.
 
 ## Adapting it
 
-It was built for one church, but only [`runner.ts`](runner.ts) is church-specific. Change the config, point it at your own song folder, and it works for any ProPresenter 7 library. Issues and pull requests are welcome.
+It was built for one church, but only [`runner.ts`](runner.ts) is church-specific. Change the config, point it at your own song folder, and it works for any ProPresenter 7 library. Without editing code, [`npm run deploy`](docs/deploy-command.md) takes the songs and the settings from JSON files. Issues and pull requests are welcome.
 
 ## License
 

@@ -1,7 +1,8 @@
 import fs from 'fs';
+import { Readable } from 'stream';
 import pMap from 'p-map';
 import type { drive_v3 } from '@googleapis/drive';
-import { logProcessingFile } from './core.js';
+import { type Log, logProcessingFile } from './core.js';
 import { ConvertedFileStats, SongsInventoryManifest } from './types.js';
 import assert from 'node:assert';
 import lodash from 'lodash';
@@ -17,6 +18,16 @@ const DEFAULT_PP7_MIME_FILE = 'application/octet-stream';
 const JSON_MIME_TYPE = 'application/json';
 const GDRIVE_FIELD_ID = 'id';
 
+export type OpenFile = (filePath: string) => Readable;
+
+/**
+ * Reads the file before the upload starts, so a missing file rejects the
+ * upload. The Drive client does not handle the errors of a file stream, which
+ * would end the process instead.
+ */
+export const openFileInMemory: OpenFile = (filePath) =>
+  Readable.from(fs.readFileSync(filePath));
+
 export const uploadAssetsToGDrive = async (
   client: drive_v3.Drive,
   rootFolderId: string,
@@ -24,6 +35,8 @@ export const uploadAssetsToGDrive = async (
   versionedDir: string,
   localManifestFilePath: string,
   localObsoleteSongsFilePath?: string,
+  log: Log = console.log,
+  openFile: OpenFile = fs.createReadStream,
 ) => {
   // ---
   // New GDrive folder
@@ -49,7 +62,7 @@ export const uploadAssetsToGDrive = async (
     },
     media: {
       mimeType: JSON_MIME_TYPE,
-      body: fs.createReadStream(localManifestFilePath),
+      body: openFile(localManifestFilePath),
     },
   });
 
@@ -65,7 +78,7 @@ export const uploadAssetsToGDrive = async (
       },
       media: {
         mimeType: JSON_MIME_TYPE,
-        body: fs.createReadStream(localObsoleteSongsFilePath),
+        body: openFile(localObsoleteSongsFilePath),
       },
     });
   }
@@ -82,13 +95,17 @@ export const uploadAssetsToGDrive = async (
           },
           media: {
             mimeType: DEFAULT_PP7_MIME_FILE,
-            body: fs.createReadStream(songFilePath),
+            body: openFile(songFilePath),
           },
         }),
       { concurrency: 5, stopOnError: true },
     )
   ).forEach(({ data }) => {
-    logProcessingFile(data.name as string, 'Uploaded successfully to GDrive.');
+    logProcessingFile(
+      data.name as string,
+      'Uploaded successfully to GDrive.',
+      log,
+    );
   });
 };
 

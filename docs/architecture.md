@@ -55,6 +55,8 @@ releaseSongs
 | [`converterService.ts`](../src/converterService.ts)                                                                                                                                      | Shared deploy steps: reading songs, name collisions, the diff and writing `.pro` files.                           |
 | [`localConverterRunner.ts`](../src/localConverterRunner.ts), [`gDriveConverterRunner.ts`](../src/gDriveConverterRunner.ts)                                                               | The two deploy modes: read the environment and the song files, then call `releaseSongs`.                          |
 | [`releaseSongs.ts`](../src/releaseSongs.ts)                                                                                                                                              | Releases loaded songs locally or to Drive; see [Releasing loaded songs](#releasing-loaded-songs).                 |
+| [`input/`](../src/input)                                                                                                                                                                 | Validates a JSON song bundle and presentation config and turns them into loaded songs and a `Config`.             |
+| [`cli/`](../src/cli)                                                                                                                                                                     | The [deploy command](deploy-command.md): checks its options and files, then calls `releaseSongs`.                 |
 | [`gDriveClient.ts`](../src/gDriveClient.ts)                                                                                                                                              | Creates a Google Drive client from explicit credentials.                                                          |
 | [`gDriveService.ts`](../src/gDriveService.ts)                                                                                                                                            | Google Drive requests: list deploy folders, read a manifest, upload a deploy.                                     |
 
@@ -66,7 +68,9 @@ releaseSongs
 - Pass the full library. A song that is missing from `songs` counts as removed.
 - `fileName` is a plain name without a path, by the rules of the system that runs the release: a backslash is part of a name on macOS and Linux, but a separator on Windows. It keeps its `.txt` ending, because manifests and `songsToBeDeleted.json` record that name.
 - Songs must already be parsed and valid. Only missing or duplicate IDs, names with a path and colliding output names are checked here.
+- `log` receives every message and is `console.log` by default. The messages hold song names, IDs and hashes, so the deploy command discards them.
 - `getClient` is called once per Drive release, after validation and staging.
+- `openFile` opens each staged file for its upload and is a file stream by default. The Drive client does not handle stream errors, so a missing file ends the process; the deploy command passes `openFileInMemory`, which rejects the release instead.
 - Drive releases also stage their files in `baseLocalDir`. An upload is not atomic and is not retried, so a failure can leave a partial Drive folder.
 
 ## Deploys are folders

@@ -7,6 +7,7 @@ Each page answers one kind of question. Start from what you are trying to do.
 | See what the project does and try it                         | [README](../README.md)                                                                                | Tutorial    |
 | Write or fix a song file                                     | [Song format](song-format.md)                                                                         | Reference   |
 | Change the church-specific settings                          | [Configuration](configuration.md)                                                                     | Reference   |
+| Deploy a JSON song bundle with the settings of any church    | [Deploy command](deploy-command.md)                                                                   | Reference   |
 | Understand how a deploy decides what ships                   | [Architecture](architecture.md)                                                                       | Explanation |
 | Understand why Mac imports are manual and checked by UUID    | [ADR 0001](adr/0001-verify-imports-by-uuid.md)                                                        | Decision    |
 | Understand what a `.pro` file contains                       | [ProPresenter format](propresenter-format.md)                                                         | Explanation |

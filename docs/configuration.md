@@ -1,5 +1,7 @@
 # Configuration
 
+This page covers `convert:local` and `convert:remote`; `npm run deploy` takes its settings from [its own files and options](deploy-command.md).
+
 Two things configure a run: the `Config` object in [`runner.ts`](../runner.ts), which describes how presentations look, and environment variables, which say where songs come from and where they go.
 
 ## `Config`
