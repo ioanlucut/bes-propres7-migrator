@@ -13,67 +13,35 @@ How to rehearse, start and undo a future switch of the BES deploy from `convert:
 
 ## Rehearse offline
 
-This runs both routes in temporary copies and needs no Drive access: the previous release is built locally with the converter that production runs. Only `npm ci` uses the network. Start a separate `bash` with Node.js 24 in a clean checkout of this repository, at the commit to be pinned, and paste one block after another. The song library is expected next to it; otherwise set `LYRICS_REPO` to its absolute path first.
+[`test:interchange`](../interchange-oracle/README.md) is the rehearsal. In a temporary folder, which it always deletes, it builds the library with both routes and switches in both directions: the JSON route continues from a text release, and the text route continues from a JSON release. It contacts neither Google Drive nor a presentation computer, and only `npm ci` uses the network.
+
+It needs Node.js 24, `python3`, a clean checkout of this repository at the commit to be approved, after `npm ci`, and a complete, trusted clone of `bes-lyrics`. The commits are fixed in [`run.ts`](../interchange-oracle/run.ts):
+
+| Part                          | Commit                                     |
+| ----------------------------- | ------------------------------------------ |
+| JSON converter                | `HEAD` of this checkout                    |
+| Text converter, as production | `ebe53cf9df08ae9d1b7fb285724a6becbf456340` |
+| Exporter and settings         | `be318b4d4b4f827b18761ca64dddd8e600fcf1b9` |
+| Songs, 26 December 2026       | `e3f17db738937bc329ae5434e139080de0cc4cf3` |
+| Mac sync script               | `17c57e6a3fc0928c850b924eb3a4e75fc00f1f6c` |
+
+Run this in the checkout. Set `LYRICS_REPO` first if the clone is not next to it:
 
 ```bash
-set -uo pipefail
-lyrics="${LYRICS_REPO:-$PWD/../bes-lyrics}"
-songs_commit=be318b4d4b4f827b18761ca64dddd8e600fcf1b9
-text_commit=ebe53cf9df08ae9d1b7fb285724a6becbf456340
-json_commit="$(git rev-parse HEAD)"
-work="$(mktemp -d)"
-mkdir "$work/lyrics" "$work/text" "$work/json" "$work/home"
-mkdir "$work/out-text" "$work/out-to-json" "$work/out-to-text"
-
-# Without the settings and credentials of this shell. The log names songs.
-clean() {
-  env -i PATH="$PATH" HOME="$work/home" TMPDIR="${TMPDIR:-/tmp}" \
-    TZ=Europe/Bucharest LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-    CONNECT_TO_G_DRIVE=false "$@" >> "$work/private.log" 2>&1
-}
-extract() { GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' git -C "$1" archive "$2" | tar -xf - -C "$3"; }
-newest() { find "$1" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1; }
-ships_nothing() { [ "$(ls "$(newest "$1")")" = manifest.json ] && echo 'OK: only a manifest'; }
-
-extract "$lyrics" "$songs_commit" "$work/lyrics" && echo 'OK: songs'
-extract "$PWD" "$text_commit" "$work/text" && echo 'OK: text converter'
-extract "$PWD" "$json_commit" "$work/json" && echo 'OK: JSON converter'
-for project in lyrics text json; do
-  (cd "$work/$project" && clean npm ci --ignore-scripts) && echo "OK: installed $project"
-done
+lyrics_repo="$(cd "${LYRICS_REPO:-../bes-lyrics}" && pwd)" &&
+  report="$(mktemp -d)/report.json" &&
+  npm run test:interchange -- --lyrics "$lyrics_repo" --report "$report" &&
+  node -p 'const { passed, commits, switches } = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); ({ passed, candidate: commits.candidate, switches })' "$report"
 ```
 
-Build the previous release with the text route, then switch to the JSON route:
+The rehearsal passed only if the whole command exits with `0` and the summary at the end shows:
 
-```bash
-(cd "$work/text" && clean env LOCAL_SOURCE_DIR="$work/lyrics/verified" \
-  LOCAL_OUT_DIR="$work/out-text" npm run convert:local) && echo 'OK: text release'
-(cd "$work/lyrics" && clean npm run export:propresenter -- \
-  --output "$work/bundle.json") && echo 'OK: export'
+- `passed: true`, and the approved commit as `candidate`;
+- four switches without mismatches, whose `stagedSongs` are `0`, `1`, `0` and `1`: in each direction, the unchanged library ships nothing and one edited song ships only that song.
 
-cp -R "$(newest "$work/out-text")" "$work/out-to-json/"
-sleep 1 # Folder names have seconds and must differ.
-(cd "$work/json" && clean npm run deploy -- --input "$work/bundle.json" \
-  --config "$work/lyrics/deploy/propresenter.json" \
-  --out-dir "$work/out-to-json" --target local) && ships_nothing "$work/out-to-json"
-```
+If a step fails, there is no report, and the console names only the step. If a comparison fails, the report has `passed: false` and lists the mismatches. Neither names songs.
 
-Switch back. The text route must continue from the folder that the JSON route just wrote, so it gets a new output folder with only that one:
-
-```bash
-cp -R "$(newest "$work/out-to-json")" "$work/out-to-text/"
-sleep 1
-(cd "$work/text" && clean env LOCAL_SOURCE_DIR="$work/lyrics/verified" \
-  LOCAL_OUT_DIR="$work/out-to-text" npm run convert:local) && ships_nothing "$work/out-to-text"
-```
-
-Every line must start with `OK`, and each switch must ship only a manifest. [`test:interchange`](../interchange-oracle/README.md) also compares the content and rehearses an edited song. When a step prints no `OK`, read `$work/private.log`; it can name songs, so do not share it. Delete everything at the end, also after a failure:
-
-```bash
-rm -rf "$work"
-```
-
-`songs_commit` is the library of 29 December 2026, whose songs equal those of 26 December 2026 that the oracles use. Neither the rehearsal nor the oracles follow newer songs by themselves, and this rehearsal does not show what production would ship: that depends on the manifest in Drive.
+The result says nothing about a real upload, about songs newer than the pinned ones, or about what production would ship next, which depends on the last manifest in Drive.
 
 ## Proposed workflow change
 
@@ -108,16 +76,26 @@ An upload is not atomic, is not retried, and leaves its folder in Drive. **Do no
 
 **Moving the folder to the trash is not enough.** The [query for previous releases](../src/gDriveService.ts) does not exclude trashed files, so a trashed folder can still be the one that the next run compares with.
 
-Every step below that changes Drive, the workflow or the Mac needs explicit approval first. The offline check covers only a folder that is already outside the root; none of these steps was tried on the real Drive.
+Every step below that changes Drive, the workflow or a presentation computer needs explicit approval first. None of them was tried on the real Drive; the offline check only covers a retry whose failed folder is already outside the root. **Stop and ask whenever a step is ambiguous or a check does not match.**
 
 1. Stop further runs, including pushes to `verified/`, and the sync on every presentation computer. Wait for a running job to end.
 2. Write down the failed run's `bes-lyrics` commit, converter pin and "deploy all" setting. The retry must use the same ones.
-3. Identify the failed folder by its ID: its name is the start time of the failed run in `Europe/Bucharest`, and its creation time and content match the log of that run. Stop if more than one folder fits.
-4. Move that folder, without deleting it, into a quarantine folder that is outside the deployment root and that no computer syncs.
-5. Repeat the exact read-only query of `getExistingFoldersFromRoot` with the same account, without adding a filter for the trash. The failed folder must be absent from the result.
-6. In the same result, find the folder whose name is closest in time to the retry. This is not always the newest one. It must be the last good release, occur once, and hold exactly one readable `manifest.json`. The converter reads only the first result page, so stop if there is a `nextPageToken` and the last good release is not on the first page.
-7. Check each presentation computer for songs of the failed folder that are already pending or imported, and note them. The retry converts them again with new UUIDs, so an imported one has to be imported once more.
-8. Get approval for the retry, then start one run and do the [operator checks](#operator-checks-after-an-approved-release). Restart the sync afterwards.
+3. Look for a folder of the failed run in the deployment root. The log of the deploy command names neither the folder nor its content, so use these facts instead:
+   - The folder name is the time when the converter started. In `Europe/Bucharest`, it must be within the time window of the deploy step, not of the whole job. GitHub shows log times in UTC.
+   - The creation time that Drive reports must be in the same window.
+   - A `manifest.json` in it must have the folder name as `updatedOn`, and exactly the inventory that `export:propresenter` gives for the recorded commit.
+
+   Read every result page, include the trash, and write down the folder ID. If more than one folder fits, or one fits only partly, stop. Without a `manifest.json`, the two times are the only evidence, so have a second person confirm the folder.
+
+4. If a folder was found, move it by its ID, without deleting it, into a quarantine folder that is outside the deployment root and that no computer syncs. If it is certain that the run created no folder, skip this step.
+5. Repeat the exact read-only query of `getExistingFoldersFromRoot` with the same account, without adding a filter for the trash. A failed folder must be absent from the result.
+6. In the first page of that result, which is all that the converter reads, find the folder whose name is closest in time to the retry. This is not always the newest one. It must be the last good release, occur once, and hold exactly one readable `manifest.json`. If it is not on the first page, stop.
+
+   An empty result makes the retry a first release that ships every song. That is only right if there never was a good release; otherwise stop.
+
+7. On each stopped presentation computer, note which songs of the failed folder are already pending or imported. Do not start its sync for this.
+8. Get approval for the retry and start one run. Then do the Drive checks, 1 to 3, of the [operator checks](#operator-checks-after-an-approved-release), while the sync is still stopped.
+9. Only if they pass, get approval to start the sync again, and then do check 4. The retry converted its songs again with new UUIDs, so a song that was imported from the failed folder is pending again and must be imported once more.
 
 A run with "deploy all" does not compare with any folder, so it also works after a failure, but it ships every song and **no removal list**. Use it only if the failed run used it, or as a separately approved decision. Then compare the inventories of the last good release and the new one by hand, and handle every renamed or removed song on the presentation computers yourself.
 
@@ -125,7 +103,7 @@ A run with "deploy all" does not compare with any folder, so it also works after
 
 1. Stop further runs, and [recover](#recover-from-a-failed-release) first if the last one failed.
 2. Restore the previous version of `deploy_to_gdrive.yml` as a whole, and `ebe53cf9df08ae9d1b7fb285724a6becbf456340` in the four places of the pin.
-3. [Rehearse](#rehearse-offline) the switch back, then get approval for the next run.
+3. [Rehearse](#rehearse-offline) again if this repository changed since the last rehearsal; it covers the switch back. Then get approval for the next run.
 
 Leave the folders in Drive. Both routes write the same manifest format, so the text route continues from a JSON release and ships only later changes. Songs that were already released are not converted again; "deploy all" would do that for the whole library.
 

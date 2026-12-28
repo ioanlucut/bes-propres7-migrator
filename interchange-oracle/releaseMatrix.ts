@@ -154,7 +154,8 @@ export const createReleaseVerifier = ({
   };
 
   return (release: Release, expected: ExpectedRelease) => {
-    const { failed, driveClients, duplicateUploads } = release;
+    const { failed, driveClients, duplicateUploads, misplacedUploads } =
+      release;
     const [staged] = release.staged ?? [];
     const [published] = release.published;
     const mismatches = new Set<string>();
@@ -170,6 +171,10 @@ export const createReleaseVerifier = ({
       'drive: client count differs',
     );
     check(duplicateUploads === 0, 'drive: uploaded a file twice');
+    check(
+      misplacedUploads === 0,
+      'drive: uploaded a file outside the new folder',
+    );
     check(release.published.length <= 1, 'drive: published several folders');
     check((release.staged ?? []).length <= 1, 'staging: wrote several folders');
 
@@ -538,6 +543,9 @@ export const runReleaseControls = async (options: MatrixOptions) => {
       published: changed.published.map((folder) => ({ ...folder, name })),
     };
   };
+  const otherTime = [1, 2]
+    .map((day) => `${year}-01-0${day}-00:00:00`)
+    .find((time) => time !== manifest.updatedOn);
   const withoutSong = (() => {
     const files = new Map(publishedFolder.files);
     files.delete(songFile);
@@ -589,7 +597,7 @@ export const runReleaseControls = async (options: MatrixOptions) => {
     {
       name: 'manifest timestamp differs from its folder',
       expected: ['staging: manifest differs'],
-      change: bothManifests({ updatedOn: `${year}-01-01-00:00:00` }),
+      change: bothManifests({ updatedOn: otherTime }),
     },
     {
       name: 'folder is named after a day that does not exist',
@@ -624,6 +632,11 @@ export const runReleaseControls = async (options: MatrixOptions) => {
       name: 'file is uploaded twice',
       expected: ['drive: uploaded a file twice'],
       change: { duplicateUploads: 1 },
+    },
+    {
+      name: 'file is uploaded to an earlier folder',
+      expected: ['drive: uploaded a file outside the new folder'],
+      change: { misplacedUploads: 1 },
     },
     {
       name: 'second Drive folder is created',

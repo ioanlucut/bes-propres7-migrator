@@ -81,7 +81,7 @@ describe('git', () => {
       HOME: PRIVATE_NAME,
     };
 
-    git(repo, 'status');
+    git(repo, 'rev-parse', 'HEAD');
 
     const env = fs.readFileSync(log, 'utf8').split('\n');
     expect(env.join('\n')).not.toContain(PRIVATE_NAME);
@@ -108,6 +108,82 @@ describe('git', () => {
 
     expect(git(repo, 'status', '--porcelain')).toBe('');
     expect(fs.existsSync(marker)).toBe(false);
+  });
+
+  describe('settings of the clone that change file content', () => {
+    const MESSAGE =
+      'A clone has its own filters, attributes or line endings. Use a plain clone.';
+    const archive = (dir: string) =>
+      git(dir, 'archive', '-o', path.join(tempDir, 'any.tar'), 'HEAD');
+    const useFilter = (...configArgs: string[]) => {
+      const filter = path.join(tempDir, PRIVATE_NAME);
+      writeScript(filter, `touch '${marker}'\ncat`);
+      ['clean', 'smudge'].forEach((step) =>
+        setup(
+          'config',
+          ...configArgs,
+          `filter.${PRIVATE_NAME}.${step}`,
+          filter,
+        ),
+      );
+    };
+    // A changed time makes Git read the file again, through its clean filter.
+    const touchSong = () => fs.utimesSync(path.join(repo, PRIVATE_NAME), 1, 1);
+
+    beforeEach(() => {
+      fs.writeFileSync(
+        path.join(repo, '.gitattributes'),
+        `* filter=${PRIVATE_NAME}\n`,
+      );
+      setup('add', '.');
+      setup('commit', '-qm', 'ANY');
+    });
+
+    it.each<[string, () => void]>([
+      ['a filter', () => useFilter()],
+      [
+        'a filter in an included file',
+        () => {
+          const included = path.join(tempDir, 'included');
+          useFilter('--file', included);
+          setup('config', 'include.path', included);
+        },
+      ],
+      ['a tar command', () => setup('config', 'tar.tar.command', 'cat')],
+      [
+        'an attributes file',
+        () => setup('config', 'core.attributesFile', PRIVATE_NAME),
+      ],
+      ['line endings', () => setup('config', 'core.autocrlf', 'true')],
+      [
+        'local attributes',
+        () => {
+          fs.mkdirSync(path.join(repo, '.git/info'), { recursive: true });
+          fs.writeFileSync(
+            path.join(repo, '.git/info/attributes'),
+            `${PRIVATE_NAME} export-ignore\n`,
+          );
+        },
+      ],
+    ])('rejects %s, also from a linked worktree', (_case, prepare) => {
+      const worktree = path.join(tempDir, 'worktree');
+      setup('worktree', 'add', '-q', worktree);
+      prepare();
+      touchSong();
+
+      [repo, worktree].forEach((dir) => {
+        expect(() => git(dir, 'status', '--porcelain')).toThrow(MESSAGE);
+        expect(() => archive(dir)).toThrow(MESSAGE);
+      });
+      expect(fs.existsSync(marker)).toBe(false);
+    });
+
+    it('accepts a committed attribute without a local filter', () => {
+      touchSong();
+
+      expect(git(repo, 'status', '--porcelain')).toBe('');
+      expect(() => archive(repo)).not.toThrow();
+    });
   });
 
   it('reads the original commit instead of its replacement', () => {

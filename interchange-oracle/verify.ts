@@ -22,7 +22,7 @@ import {
 // Runs inside the extracted candidate, on the builds that `run.ts` made. Its
 // output may name songs, so `run.ts` only reads the results file.
 const SONG_COUNT = 1941;
-const RELEASE_CONTROL_COUNT = 15;
+const RELEASE_CONTROL_COUNT = 16;
 const MACRO_UUID = '3ffd01b7-104f-499f-aac9-a13135006d0e';
 
 const workDir = process.argv[2];
@@ -175,6 +175,7 @@ const switches = [
     failed: false,
     driveClients: 0,
     duplicateUploads: 0,
+    misplacedUploads: 0,
     published: [],
   };
   const noChange = getStaged(`out-${name}`);

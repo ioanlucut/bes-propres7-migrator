@@ -24,6 +24,8 @@ export type Release = {
   driveClients: number;
   /** Repeated uploads of one name into one folder. Drive would keep both. */
   duplicateUploads: number;
+  /** Uploads to an earlier folder, or not to exactly one new folder. */
+  misplacedUploads: number;
   /** Every new entry of the output folder. Nothing if it was not created. */
   staged?: Folder[];
   /** Every new Drive folder. */
@@ -39,7 +41,7 @@ export type ReleaseOptions = {
 };
 
 type CreateRequest = {
-  requestBody: { name: string; parents: string[] };
+  requestBody: { name: string; parents?: string[] };
   media: { body?: Readable };
 };
 
@@ -58,27 +60,38 @@ export const readFolder = (dir: string): Folder => ({
 /** Answers the requests of a release from memory, without a login or network. */
 export const createFakeClient = (drive: Folder[], failUploadOf?: string) => {
   const uploads = new Set<string>();
-  let duplicateUploads = 0;
+  const counts = { duplicateUploads: 0, misplacedUploads: 0 };
+  const earlierFolders = drive.length;
 
   const client = {
     files: {
       create: async ({ requestBody, media }: CreateRequest) => {
-        const { name, parents } = requestBody;
+        const { name, parents = [] } = requestBody;
+        const folder = drive[Number(parents[0])];
 
-        if (parents[0] === ROOT_ID) {
+        if (parents.length === 1 && parents[0] === ROOT_ID) {
           drive.push({ name, files: new Map() });
           return { data: { id: String(drive.length - 1), name } };
         }
 
         const uploadId = `${parents[0]}/${name}`;
-        duplicateUploads += uploads.has(uploadId) ? 1 : 0;
+        // Drive accepts this, so only the count shows it, in every outcome.
+        if (
+          parents.length !== 1 ||
+          !drive.slice(earlierFolders).includes(folder)
+        ) {
+          counts.misplacedUploads += 1;
+          return { data: { id: uploadId, name } };
+        }
+
+        counts.duplicateUploads += uploads.has(uploadId) ? 1 : 0;
         uploads.add(uploadId);
 
         const content = Buffer.concat(await (media.body as Readable).toArray());
         if (name === failUploadOf) {
           throw new Error('The fake Drive rejects this upload.');
         }
-        drive[Number(parents[0])].files.set(name, content);
+        folder.files.set(name, content);
         return { data: { id: uploadId, name } };
       },
       list: async ({ q }: { q: string }) => {
@@ -107,7 +120,7 @@ export const createFakeClient = (drive: Folder[], failUploadOf?: string) => {
     },
   } as unknown as drive_v3.Drive;
 
-  return { client, getDuplicateUploads: () => duplicateUploads };
+  return { client, counts };
 };
 
 /** Folder names have seconds, so a later release must start in a later one. */
@@ -146,10 +159,7 @@ export const createReleaser = ({
     const input = path.join(releaseDir, 'bundle.json');
     const outDir = path.join(releaseDir, 'out');
     const folderCount = drive.length;
-    const { client, getDuplicateUploads } = createFakeClient(
-      drive,
-      failUploadOf,
-    );
+    const { client, counts } = createFakeClient(drive, failUploadOf);
     let driveClients = 0;
     let failed = false;
 
@@ -191,7 +201,7 @@ export const createReleaser = ({
     return {
       failed,
       driveClients,
-      duplicateUploads: getDuplicateUploads(),
+      ...counts,
       stagingDir: path.join(outDir, staged?.[0]?.name ?? ''),
       staged,
       published: drive.slice(folderCount),

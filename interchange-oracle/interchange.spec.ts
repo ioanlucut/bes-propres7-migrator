@@ -189,13 +189,14 @@ describe('interchange oracle', () => {
     );
 
     it(
-      'fail in every case, also a failed one, that repeats an upload or folder',
+      'fail in every case, also a failed one, with a wrong upload or folder',
       async () => {
         const extraFolder = { name: PRIVATE_NAME, files: new Map() };
         const cases = await runReleaseMatrix(
           toMatrix(
             damageReleases(({ published, staged }) => ({
               duplicateUploads: 1,
+              misplacedUploads: 1,
               published: [...published, extraFolder, extraFolder],
               staged: [...(staged ?? []), extraFolder, extraFolder],
             })),
@@ -207,6 +208,7 @@ describe('interchange oracle', () => {
           expect(mismatches).toEqual(
             expect.arrayContaining([
               'drive: uploaded a file twice',
+              'drive: uploaded a file outside the new folder',
               'drive: published several folders',
               'staging: wrote several folders',
             ]),
@@ -283,7 +285,7 @@ describe('interchange oracle', () => {
       async () => {
         const controls = await runReleaseControls(toMatrix());
 
-        expect(controls).toHaveLength(15);
+        expect(controls).toHaveLength(16);
         expect(controls.filter(({ rejected }) => !rejected)).toEqual([]);
       },
       TIMEOUT_MS,
@@ -308,6 +310,7 @@ describe('interchange oracle', () => {
             failed: false,
             driveClients: 0,
             duplicateUploads: 0,
+            misplacedUploads: 0,
             staged: [{ name, files }],
             published: [],
           },
@@ -323,7 +326,7 @@ describe('interchange oracle', () => {
 
   describe('fake Drive', () => {
     it('counts a repeated upload, also when the first one failed', async () => {
-      const { client, getDuplicateUploads } = createFakeClient([], 'B');
+      const { client, counts } = createFakeClient([], 'B');
       const create = (name: string, parent: string) =>
         client.files.create({
           requestBody: { name, parents: [parent] },
@@ -333,10 +336,38 @@ describe('interchange oracle', () => {
 
       await create('A', '0');
       await expect(create('B', '0')).rejects.toThrow('rejects this upload');
-      expect(getDuplicateUploads()).toBe(0);
+      expect(counts.duplicateUploads).toBe(0);
       await create('A', '0');
       await expect(create('B', '0')).rejects.toThrow('rejects this upload');
-      expect(getDuplicateUploads()).toBe(2);
+      expect(counts).toEqual({ duplicateUploads: 2, misplacedUploads: 0 });
+    });
+
+    it('counts uploads outside the new folder and changes no earlier one', async () => {
+      const earlier = {
+        name: 'ANY_FOLDER',
+        files: new Map([['manifest.json', Buffer.from('EARLIER')]]),
+      };
+      const drive = [earlier];
+      const { client, counts } = createFakeClient(drive, 'manifest.json');
+      const create = (name: string, parents?: string[]) =>
+        client.files.create({
+          requestBody: { name, parents },
+          media: { body: Readable.from(Buffer.from('ANY')) },
+        });
+
+      await create('manifest.json', ['0']);
+      await create('Song A.pro', ['0']);
+      await create('Song A.pro', ['UNKNOWN_FOLDER']);
+      await create('Song A.pro');
+      await create('NEW_FOLDER', ['FAKE_ROOT']);
+      await create('Song A.pro', ['1', '0']);
+      await create('Song A.pro', ['1']);
+
+      expect(counts).toEqual({ duplicateUploads: 0, misplacedUploads: 5 });
+      expect([...earlier.files]).toEqual([
+        ['manifest.json', Buffer.from('EARLIER')],
+      ]);
+      expect([...drive[1].files.keys()]).toEqual(['Song A.pro']);
     });
 
     it.each(['9999-01-01-00:00:00', PRIVATE_NAME.toLowerCase()])(
