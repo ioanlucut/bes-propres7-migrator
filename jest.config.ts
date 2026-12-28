@@ -1,13 +1,16 @@
+import lodash from 'lodash';
+import path from 'path';
 import { createDefaultEsmPreset } from 'ts-jest';
 
 const { extensionsToTreatAsEsm, transform } = createDefaultEsmPreset();
+const PROTO_DIR = path.join(import.meta.dirname, 'proto', path.sep);
 
 export default {
   extensionsToTreatAsEsm,
   transform: {
     // Jest knows no CommonJS `.ts` files next to ESM ones, so `proto/` is ESM
     // here. `runner.spec.ts` covers its real format, CommonJS.
-    '/proto/.+\\.ts$': [
+    [`^${lodash.escapeRegExp(PROTO_DIR)}.+\\.ts$`]: [
       'ts-jest',
       {
         useESM: true,

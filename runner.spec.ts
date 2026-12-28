@@ -7,7 +7,7 @@ import { getOnlyDeploymentDir } from './corpus-oracle/verifyBuild.js';
 import { createSongFileContent } from './mocks/deployment.js';
 import { Presentation } from './proto/presentation.js';
 
-const ROOT = process.cwd();
+const ROOT = import.meta.dirname;
 const COMPILE_TIMEOUT_MS = 120_000;
 const TSC = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 
@@ -23,7 +23,9 @@ describe('runner', () => {
       encoding: 'utf8',
       // An allowlist, so no Drive setting or credential can reach the runner.
       env: {
-        PATH: process.env.PATH,
+        PATH: [path.dirname(process.execPath), process.env.PATH].join(
+          path.delimiter,
+        ),
         HOME: process.env.HOME,
         TZ: process.env.TZ,
         CONNECT_TO_G_DRIVE: 'false',
