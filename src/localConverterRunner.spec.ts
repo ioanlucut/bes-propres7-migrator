@@ -249,6 +249,19 @@ describe('localConverterRunner', () => {
     });
   });
 
+  it('converts a song with a backslash in its file name', async () => {
+    writeSong('Song\\C.txt', 'C', '1');
+
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(FIRST_DEPLOYMENT_DIR)).toEqual([
+      'Song A.pro',
+      'Song B.pro',
+      'Song\\C.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+  });
+
   it('ignores `.DS_Store` among the songs and the previous deployments', async () => {
     fs.mkdirSync(path.join(sourceDir, 'nested'));
     [sourceDir, path.join(sourceDir, 'nested'), baseLocalDir].forEach((dir) =>
@@ -335,6 +348,32 @@ describe('localConverterRunner', () => {
       'Song B.pro',
       MANIFEST_FILE_NAME,
     ]);
+  });
+
+  it('names the folder after the time before the songs are read', async () => {
+    const readFileSync = fs.readFileSync;
+    jest.spyOn(fs, 'readFileSync').mockImplementation(((
+      ...args: Parameters<typeof readFileSync>
+    ) => {
+      jest.setSystemTime(SECOND_DEPLOYMENT_DATE);
+      return readFileSync(...args);
+    }) as typeof readFileSync);
+
+    try {
+      await deployAt(FIRST_DEPLOYMENT_DATE);
+    } finally {
+      jest.mocked(fs.readFileSync).mockRestore();
+    }
+
+    expect(fs.readdirSync(baseLocalDir)).toEqual([FIRST_DEPLOYMENT_DIR]);
+  });
+
+  it('looks for the previous manifest under the normalized folder name', async () => {
+    fs.mkdirSync(path.join(baseLocalDir, '2024-4-9-17:18:05'));
+
+    await expect(deployAt(SECOND_DEPLOYMENT_DATE)).rejects.toThrow(
+      new RegExp(`ENOENT.*${FIRST_DEPLOYMENT_DIR}`),
+    );
   });
 
   it.each([

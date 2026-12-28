@@ -4,25 +4,16 @@ import lodash from 'lodash';
 import recursive from 'recursive-readdir';
 import { compileSong } from './compileSong.js';
 import { Config } from './proPresenter7SongConverter.js';
-import {
-  DS_STORE_FILE,
-  MANIFEST_FILE_NAME,
-  PRO_EXTENSION,
-  SONGS_TO_BE_DELETED_FILE_NAME,
-} from './constants.js';
-import {
-  getClosestVersionedDir,
-  getVersionedDir,
-  parseDateFromVersionedDir,
-} from './core.js';
+import { DS_STORE_FILE, PRO_EXTENSION } from './constants.js';
+import { getClosestVersionedDir, getVersionedDir } from './core.js';
 import {
   ConvertedFileStats,
   DeployableSong,
+  ReleasableSong,
   SongManifest,
   SongsInventoryManifest,
 } from './types.js';
 import { parseSong } from './songsParser.js';
-import { generateManifest } from './manifestGenerator.js';
 
 const { isEmpty, isEqual } = lodash;
 
@@ -44,7 +35,7 @@ export type OutputFileNameCollision = {
 };
 
 export const findOutputFileNameCollisions = (
-  songs: Pick<DeployableSong, 'fileName' | 'sourceFilePath' | 'song'>[],
+  songs: ReleasableSong[],
 ): OutputFileNameCollision[] => {
   const byOutputName = songs.reduce(
     (groups, { fileName, sourceFilePath, song }) => {
@@ -76,9 +67,7 @@ export const findOutputFileNameCollisions = (
     }));
 };
 
-export const assertUniqueOutputFileNames = (
-  songs: Pick<DeployableSong, 'fileName' | 'sourceFilePath' | 'song'>[],
-) => {
+export const assertUniqueOutputFileNames = (songs: ReleasableSong[]) => {
   const collisions = findOutputFileNameCollisions(songs);
 
   if (isEmpty(collisions)) {
@@ -103,7 +92,7 @@ export const assertUniqueOutputFileNames = (
 };
 
 export const getConvertedAndWrittenToLocalOutDirSongs = (
-  songsToGenerate: DeployableSong[],
+  songsToGenerate: ReleasableSong[],
   dir: string,
   config: Config,
 ) => {
@@ -203,51 +192,3 @@ export const getDeployableSongs = async (sourceDir: string) =>
 
     return { song, fileName, fileAsText, sourceFilePath } as DeployableSong;
   });
-
-export const getBasicDeploymentInfo = async (
-  sourceDir: string,
-  baseLocalDir: string,
-) => {
-  const versionedDir = getVersionedDir();
-  const deploymentDate = parseDateFromVersionedDir(versionedDir);
-  const deploymentVersionedDir = `${baseLocalDir}/${versionedDir}`;
-
-  // ---
-  // Current deployment
-  const deployableSongs = await getDeployableSongs(sourceDir);
-
-  const problematicSongs = deployableSongs.filter(({ song }) => !song.id);
-  if (!isEmpty(problematicSongs)) {
-    throw new Error(
-      `The following songs are missing an ID: ${JSON.stringify(
-        problematicSongs.map(({ fileName }) => fileName),
-      )}`,
-    );
-  }
-
-  assertUniqueOutputFileNames(deployableSongs);
-
-  const currentManifest = {
-    inventory: await generateManifest(deployableSongs),
-    updatedOn: versionedDir,
-  } as SongsInventoryManifest;
-
-  const localManifestFilePath = path.join(
-    deploymentVersionedDir,
-    MANIFEST_FILE_NAME,
-  );
-  const localObsoleteSongsFilePath = path.join(
-    deploymentVersionedDir,
-    SONGS_TO_BE_DELETED_FILE_NAME,
-  );
-
-  return {
-    versionedDir,
-    deploymentDate,
-    deploymentVersionedDir,
-    deployableSongs,
-    currentManifest,
-    localManifestFilePath,
-    localObsoleteSongsFilePath,
-  };
-};

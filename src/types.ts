@@ -142,11 +142,16 @@ export type SongsInventoryManifest = {
   inventory: SongManifest[];
 };
 
-export type DeployableSong = {
+export type ReleasableSong = {
   song: Song;
+  /** The `.txt` name, which manifests and removal lists keep. */
   fileName: string;
-  fileAsText: string;
+  /** Only used to report name collisions. */
   sourceFilePath?: string;
+};
+
+export type DeployableSong = ReleasableSong & {
+  fileAsText: string;
 };
 
 export type ConvertedFileStats = {

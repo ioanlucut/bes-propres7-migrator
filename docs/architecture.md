@@ -22,15 +22,18 @@ The migrator is a batch job: it reads every song, decides which ones changed sin
 ```text
 runner.ts ── Config + env ──┐
                             ▼
-converterService.getBasicDeploymentInfo
-  ├─ getDeployableSongs      read every .txt under LOCAL_SOURCE_DIR → songsParser.parseSong
-  ├─ id check                every song needs an `id`, and ids must be unique
+localConverterRunner / gDriveConverterRunner
+  └─ getDeployableSongs      read every .txt under LOCAL_SOURCE_DIR → songsParser.parseSong
+                            │  loaded songs + explicit settings
+                            ▼
+releaseSongs
+  ├─ validation              every song needs a unique `id` and a unique output name
   └─ generateManifest        [{ id, fileName, contentHash }] sorted by file name
                             │
             ┌───────────────┴────────────────┐
             ▼                                ▼
-  localConverterRunner              gDriveConverterRunner
-  previous = newest folder          previous = newest folder
+  releaseSongsLocally               releaseSongsToGDrive
+  previous = closest folder         previous = closest folder
   in LOCAL_OUT_DIR                  in GDRIVE_ROOT_FOLDER_ID
             │                                │
             └──── getSongDiffFromManifest ───┘
@@ -49,13 +52,26 @@ converterService.getBasicDeploymentInfo
 | [`proPresenter7SongConverter.ts`](../src/proPresenter7SongConverter.ts)                                                                                                                  | Builds the protobuf `Presentation`; see [ProPresenter format](propresenter-format.md).                            |
 | [`compileSong.ts`](../src/compileSong.ts)                                                                                                                                                | Compiles one parsed song and its `Config` to `.pro` bytes, without files, network, clock or environment.          |
 | [`txtToRtfConverter.ts`](../src/txtToRtfConverter.ts)                                                                                                                                    | Renders section text into the RTF template, escaping Romanian characters.                                         |
-| [`converterService.ts`](../src/converterService.ts)                                                                                                                                      | Shared deploy steps: reading songs, the manifest, the diff and writing `.pro` files.                              |
-| [`localConverterRunner.ts`](../src/localConverterRunner.ts), [`gDriveConverterRunner.ts`](../src/gDriveConverterRunner.ts)                                                               | The two deploy modes.                                                                                             |
-| [`gDriveService.ts`](../src/gDriveService.ts)                                                                                                                                            | Google Drive client: list deploy folders, read a manifest, upload a deploy.                                       |
+| [`converterService.ts`](../src/converterService.ts)                                                                                                                                      | Shared deploy steps: reading songs, name collisions, the diff and writing `.pro` files.                           |
+| [`localConverterRunner.ts`](../src/localConverterRunner.ts), [`gDriveConverterRunner.ts`](../src/gDriveConverterRunner.ts)                                                               | The two deploy modes: read the environment and the song files, then call `releaseSongs`.                          |
+| [`releaseSongs.ts`](../src/releaseSongs.ts)                                                                                                                                              | Releases loaded songs locally or to Drive; see [Releasing loaded songs](#releasing-loaded-songs).                 |
+| [`gDriveClient.ts`](../src/gDriveClient.ts)                                                                                                                                              | Creates a Google Drive client from explicit credentials.                                                          |
+| [`gDriveService.ts`](../src/gDriveService.ts)                                                                                                                                            | Google Drive requests: list deploy folders, read a manifest, upload a deploy.                                     |
+
+## Releasing loaded songs
+
+`releaseSongsLocally` and `releaseSongsToGDrive` take songs that are already parsed, so a caller can load them from anywhere. They never read song files, `.env` or application settings from the environment: the config, output folder, start time, Drive client, root folder and `force` are all arguments. The time zone still comes from the process, because folder names use local time.
+
+- Import them from `src/releaseSongs.ts`. The package entrypoint also exports the two runners, which load `.env`.
+- Pass the full library. A song that is missing from `songs` counts as removed.
+- `fileName` is a plain name without a path, by the rules of the system that runs the release: a backslash is part of a name on macOS and Linux, but a separator on Windows. It keeps its `.txt` ending, because manifests and `songsToBeDeleted.json` record that name.
+- Songs must already be parsed and valid. Only missing or duplicate IDs, names with a path and colliding output names are checked here.
+- `getClient` is called once per Drive release, after validation and staging.
+- Drive releases also stage their files in `baseLocalDir`. An upload is not atomic and is not retried, so a failure can leave a partial Drive folder.
 
 ## Deploys are folders
 
-Every run creates a folder named after its start time, `YYYY-MM-DD-HH:MM:SS` in the `TZ` time zone. It holds the `manifest.json` of the full library at that moment plus the `.pro` files of the songs that changed. The folders are an append-only history: the newest folder's manifest is the baseline for the next run, and the Mac sync replays folders in name order.
+Every run creates a folder named after its start time, `YYYY-MM-DD-HH:MM:SS` in the `TZ` time zone. It holds the `manifest.json` of the full library at that moment plus the `.pro` files of the songs that changed. The folders are an append-only history: the next run diffs against the folder whose timestamp is closest to its own, normally the newest one, and the Mac sync replays folders in name order.
 
 ```json
 {
@@ -91,7 +107,7 @@ The `contentHash` comes from the song file itself, where [`bes-lyrics`](https://
 1. Check that every required environment variable is set.
 2. Parse all songs and build the manifest; any invalid song aborts the run before anything is uploaded.
 3. List the deploy folders under `GDRIVE_ROOT_FOLDER_ID`. With none, or with `FORCE_RELEASE_OF_ALL_SONGS=true`, convert and upload every song.
-4. Otherwise download the newest folder's `manifest.json` and diff against it.
+4. Otherwise download the `manifest.json` of the folder closest in time and diff against it.
 5. With no changes, stop without creating a Drive folder.
 6. Convert the changed songs, then create the new Drive folder and upload `manifest.json`, `songsToBeDeleted.json` and the `.pro` files, five uploads at a time.
 

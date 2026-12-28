@@ -1,15 +1,8 @@
-import dotenv from 'dotenv';
 import { assertUniqueness } from './core.js';
-import { Song, SongManifest } from './types.js';
-
-dotenv.config();
+import type { ReleasableSong, SongManifest } from './types.js';
 
 export const generateManifest = async (
-  deployableSongs: Array<{
-    song: Song;
-    fileName: string;
-    fileAsText: string;
-  }>,
+  deployableSongs: Pick<ReleasableSong, 'song' | 'fileName'>[],
 ) => {
   assertUniqueness(deployableSongs.map(({ song }) => song.id));
 
