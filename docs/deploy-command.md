@@ -46,7 +46,7 @@ The output of the command holds no song names, texts, IDs, hashes or credentials
 
 `FORCE_RELEASE_OF_ALL_SONGS` has no effect here. A workflow that calls this command must set `TZ`, the root folder and an absolute `--out-dir` itself, take the credentials from its secrets, and add `--force-all` only when its "deploy all" input is `true`. No workflow uses the command yet.
 
-An upload is not atomic. After a failure, check Drive for a partial folder before running again, because the next run compares with the closest folder.
+An upload is not atomic. After a failure, check Drive for a partial folder before running again, because the next run compares with the closest folder; the [runbook](json-deploy-runbook.md#recover-from-a-failed-release) lists each case.
 
 ## Song bundle
 

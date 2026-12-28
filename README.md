@@ -106,6 +106,7 @@ client-sync-windows/ the same sync as a Windows scheduled task
 displays-switch/     one-click display layouts for ProPresenter and PowerPoint
 windows-templates/   reference .pro files saved by ProPresenter for Windows
 corpus-oracle/       full-library regression check against the last verified converter
+interchange-oracle/  offline check of the JSON route against the text route
 docs/                guides, reference and explanations
 ```
 
@@ -119,6 +120,7 @@ docs/                guides, reference and explanations
 | `npm run format:check`     | Prettier                                                                              |
 | `npm run test:sync-script` | Tests the presentation Mac sync script against throwaway folders                      |
 | `npm run test:corpus`      | [Checks a full-library build](corpus-oracle/) against the last one                    |
+| `npm run test:interchange` | [Checks a switch between the text and the JSON route](interchange-oracle/)            |
 | `npm run convert:local`    | Converts a song folder into `out_temp_for_local/`                                     |
 | `npm run convert:remote`   | Converts and uploads the changes to Google Drive                                      |
 | `npm run deploy`           | [Releases a JSON song bundle](docs/deploy-command.md) with the settings of any church |
