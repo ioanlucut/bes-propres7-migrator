@@ -5,11 +5,6 @@ import {
   createSongFileContent,
   deploymentConfigFixture,
 } from '../mocks/deployment';
-import {
-  DS_STORE_FILE,
-  MANIFEST_FILE_NAME,
-  SONGS_TO_BE_DELETED_FILE_NAME,
-} from './constants';
 import { convertSongsToPP7FormatRemotely } from './gDriveConverterRunner';
 
 const mockFiles = { create: jest.fn(), get: jest.fn(), list: jest.fn() };
@@ -48,6 +43,11 @@ type Manifest = {
   updatedOn: string;
   inventory: { id: string; fileName: string; contentHash: string }[];
 };
+
+// Literal on purpose: other tools rely on these names, so a rename must fail.
+const MANIFEST_FILE_NAME = 'manifest.json';
+const SONGS_TO_BE_DELETED_FILE_NAME = 'songsToBeDeleted.json';
+const DS_STORE_FILE = '.DS_Store';
 
 const ROOT_ID = 'ANY_ROOT_ID';
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';

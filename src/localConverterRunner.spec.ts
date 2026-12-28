@@ -5,8 +5,11 @@ import {
   createSongFileContent,
   deploymentConfigFixture,
 } from '../mocks/deployment';
-import { DS_STORE_FILE, MANIFEST_FILE_NAME } from './constants';
 import { convertSongsToPP7FormatLocally } from './localConverterRunner';
+
+// Literal on purpose: other tools rely on these names, so a rename must fail.
+const MANIFEST_FILE_NAME = 'manifest.json';
+const DS_STORE_FILE = '.DS_Store';
 
 const FIRST_DEPLOYMENT_DATE = new Date(2024, 3, 9, 17, 18, 5);
 const SECOND_DEPLOYMENT_DATE = new Date(2024, 3, 9, 17, 19, 5);
