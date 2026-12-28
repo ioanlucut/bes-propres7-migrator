@@ -506,6 +506,23 @@ describe('gDriveConverterRunner', () => {
     });
   });
 
+  it('publishes a song with a backslash in its file name', async () => {
+    writeSong('C', '1', 'Song\\C.txt');
+    addDeployment(PREVIOUS_DIR, SONGS_A_AND_B);
+
+    await deploy();
+
+    expect([...getUploads().keys()].sort()).toEqual([
+      'Song\\C.pro',
+      MANIFEST_FILE_NAME,
+      SONGS_TO_BE_DELETED_FILE_NAME,
+    ]);
+    expect(listStaging()).toEqual([...getUploads().keys()].sort());
+    expect(getUploadedJson(MANIFEST_FILE_NAME).inventory).toContainEqual(
+      toRow('C', '1', 'Song\\C.txt'),
+    );
+  });
+
   it('ignores `.DS_Store` among the songs', async () => {
     fs.mkdirSync(path.join(sourceDir, 'nested'));
     [sourceDir, path.join(sourceDir, 'nested')].forEach((dir) =>

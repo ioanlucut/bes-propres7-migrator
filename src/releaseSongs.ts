@@ -48,10 +48,8 @@ export type GDriveTarget = {
   rootFolderId: string;
 };
 
-const PATH_SEPARATOR_REGEX = /[\\/]/;
-
 const isPlainFileName = (fileName: string) =>
-  !['', '.', '..'].includes(fileName) && !PATH_SEPARATOR_REGEX.test(fileName);
+  !['', '.', '..'].includes(fileName) && path.basename(fileName) === fileName;
 
 const createManifest = async (
   songs: ReleasableSong[],
@@ -209,13 +207,14 @@ export const releaseSongsToGDrive = async ({
   config,
   baseLocalDir,
   startedAt,
-  gDrive: { getClient, rootFolderId },
+  gDrive,
   force,
 }: ReleaseInput & { gDrive: GDriveTarget; force: boolean }) => {
+  const { rootFolderId } = gDrive;
   const manifest = await createManifest(songs, getVersionedDir(startedAt));
   const { versionedDir, deploymentDate, stagingDir, manifestFilePath } =
     stageManifest(manifest, baseLocalDir);
-  const client = getClient();
+  const client = gDrive.getClient();
 
   const previousDeployments = (
     await getExistingFoldersFromRoot(client, rootFolderId)

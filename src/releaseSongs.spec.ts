@@ -65,6 +65,22 @@ const unsetAmbientEnv = () =>
     Reflect.deleteProperty(process.env, name),
   );
 
+// Windows treats a backslash and a drive prefix as part of a path, POSIX does not.
+const PLATFORM_NAMES =
+  path.sep === '\\'
+    ? {
+        accepted: [],
+        rejected: ['..\\outside.txt', 'nested\\Song C.txt', 'C:Song C.txt'],
+      }
+    : {
+        accepted: [
+          ['..\\Song.txt', '..\\Song.pro'],
+          ['nested\\Song.txt', 'nested\\Song.pro'],
+          ['A: Song, (live).txt', 'A: Song, (live).pro'],
+        ],
+        rejected: [],
+      };
+
 const SONGS = [createSong('B'), createSong('A')];
 const PREVIOUS_MANIFEST = {
   updatedOn: PREVIOUS_DIR,
@@ -250,6 +266,30 @@ describe('releaseSongs', () => {
       },
     );
 
+    it('keeps the receiver of `getClient` and the root it started with', async () => {
+      const { gDrive, uploads, queries } = createGDrive();
+      const target = {
+        client: gDrive.getClient(),
+        rootFolderId: ROOT_ID,
+        getClient() {
+          this.rootFolderId = 'CHANGED_ROOT_ID';
+          return this.client;
+        },
+      };
+
+      await releaseSongsToGDrive({
+        songs: SONGS,
+        config: deploymentConfigFixture,
+        baseLocalDir,
+        startedAt: STARTED_AT,
+        gDrive: target,
+        force: false,
+      });
+
+      expect(queries[0]).toContain(`'${ROOT_ID}' in parents`);
+      expect(uploads[0]).toEqual({ name: DEPLOYMENT_DIR, parent: ROOT_ID });
+    });
+
     it('asks for no client when the staging folder exists', async () => {
       const { gDrive } = createGDrive();
       fs.mkdirSync(path.join(baseLocalDir, DEPLOYMENT_DIR));
@@ -294,9 +334,9 @@ describe('releaseSongs', () => {
 
   it.each([
     ['..Song.v2.txt', '..Song.v2.pro'],
-    ['A: Song, (live).txt', 'A: Song, (live).pro'],
     ['Cântec.TXT', 'Cântec.pro'],
     ['Without extension', 'Without extension'],
+    ...PLATFORM_NAMES.accepted,
   ])('accepts the plain file name "%s"', async (fileName, outputFileName) => {
     await releaseSongsLocally({
       songs: [createSong('A', fileName)],
@@ -317,11 +357,11 @@ describe('releaseSongs', () => {
       './Song A.txt',
       'nested/Song C.txt',
       '/Song C.txt',
-      '..\\outside.txt',
-      'nested\\Song C.txt',
+      'nested/',
       '.',
       '..',
       '',
+      ...PLATFORM_NAMES.rejected,
     ].map((fileName): [string, ReleasableSong, RegExp] => [
       `is named "${fileName}"`,
       createSong('C', fileName),

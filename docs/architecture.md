@@ -64,7 +64,7 @@ releaseSongs
 
 - Import them from `src/releaseSongs.ts`. The package entrypoint also exports the two runners, which load `.env`.
 - Pass the full library. A song that is missing from `songs` counts as removed.
-- `fileName` is a plain name without a path. It keeps its `.txt` ending, because manifests and `songsToBeDeleted.json` record that name.
+- `fileName` is a plain name without a path, by the rules of the system that runs the release: a backslash is part of a name on macOS and Linux, but a separator on Windows. It keeps its `.txt` ending, because manifests and `songsToBeDeleted.json` record that name.
 - Songs must already be parsed and valid. Only missing or duplicate IDs, names with a path and colliding output names are checked here.
 - `getClient` is called once per Drive release, after validation and staging.
 - Drive releases also stage their files in `baseLocalDir`. An upload is not atomic and is not retried, so a failure can leave a partial Drive folder.

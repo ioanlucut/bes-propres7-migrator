@@ -249,6 +249,19 @@ describe('localConverterRunner', () => {
     });
   });
 
+  it('converts a song with a backslash in its file name', async () => {
+    writeSong('Song\\C.txt', 'C', '1');
+
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(FIRST_DEPLOYMENT_DIR)).toEqual([
+      'Song A.pro',
+      'Song B.pro',
+      'Song\\C.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+  });
+
   it('ignores `.DS_Store` among the songs and the previous deployments', async () => {
     fs.mkdirSync(path.join(sourceDir, 'nested'));
     [sourceDir, path.join(sourceDir, 'nested'), baseLocalDir].forEach((dir) =>
