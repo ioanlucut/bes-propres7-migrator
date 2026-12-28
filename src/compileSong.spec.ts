@@ -1,3 +1,4 @@
+import * as migrator from '..';
 import { checkPresentationUuids } from '../corpus-oracle/comparePresentations';
 import {
   createSongFileContent,
@@ -18,11 +19,14 @@ const IO_MODULES = ['fs', 'fs/promises', 'http', 'https', 'net'].flatMap(
   (name) => [name, `node:${name}`],
 );
 
-const createSequentialUuids = () => {
-  let count = 0;
-
-  return { createUuid: () => `UUID_${++count}` };
-};
+// A method that needs its receiver, like that of a class instance.
+const createSequentialUuids = () => ({
+  count: 0,
+  createUuid() {
+    this.count += 1;
+    return `UUID_${this.count}`;
+  },
+});
 
 const getSlideUuids = (presentation: Presentation) =>
   presentation.cues.map(({ actions }) =>
@@ -44,6 +48,13 @@ const getRtf = (presentation: Presentation, cueIndex: number) =>
 describe('compileSong', () => {
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it('is exported by the package next to the existing converter', () => {
+    expect(migrator.compileSong).toBe(compileSong);
+    expect(migrator.convertSongToProPresenter7).toBe(
+      convertSongToProPresenter7,
+    );
   });
 
   it('returns the encoded bytes of the converted presentation', () => {
@@ -183,29 +194,57 @@ describe('compileSong', () => {
     expect(after).toEqual(before);
   });
 
-  it('loads and runs without file system or network modules', () => {
-    jest.resetModules();
-    IO_MODULES.forEach((name) =>
-      jest.doMock(name, () => {
-        throw new Error(`The compiler must not load "${name}".`);
-      }),
-    );
-
-    try {
-      const isolated =
-        jest.requireActual<typeof import('./compileSong')>('./compileSong');
-
-      expect(
-        isolated.compileSong(
-          ANY_SONG,
-          deploymentConfigFixture,
-          createSequentialUuids(),
-        ),
-      ).toEqual(
-        compileSong(ANY_SONG, deploymentConfigFixture, createSequentialUuids()),
+  it.each([
+    { environment: 'an empty', env: {} },
+    {
+      environment: 'a populated',
+      env: { NODE_ENV: 'production', TZ: 'Pacific/Auckland', LANG: 'ro_RO' },
+    },
+  ])(
+    'loads and runs without IO modules in $environment environment',
+    ({ env }) => {
+      const originalEnv = process.env;
+      const mismatches = new Map<string, number>();
+      const expected = compileSong(
+        ANY_SONG,
+        deploymentConfigFixture,
+        createSequentialUuids(),
       );
-    } finally {
-      IO_MODULES.forEach((name) => jest.dontMock(name));
-    }
-  });
+
+      try {
+        process.env = env as NodeJS.ProcessEnv;
+        jest.isolateModules(() => {
+          IO_MODULES.forEach((name) =>
+            jest.doMock(name, () => {
+              throw new Error(`The compiler must not load "${name}".`);
+            }),
+          );
+          const isolated =
+            jest.requireActual<typeof import('./compileSong')>('./compileSong');
+
+          expect(isolated.compileSong).not.toBe(compileSong);
+          expect(
+            isolated.compileSong(
+              ANY_SONG,
+              deploymentConfigFixture,
+              createSequentialUuids(),
+            ),
+          ).toEqual(expected);
+          checkPresentationUuids(
+            Presentation.decode(
+              isolated.compileSong(ANY_SONG, deploymentConfigFixture),
+            ),
+            deploymentConfigFixture.refMacroId,
+            new Set(),
+            mismatches,
+          );
+        });
+      } finally {
+        IO_MODULES.forEach((name) => jest.dontMock(name));
+        process.env = originalEnv;
+      }
+
+      expect([...mismatches]).toEqual([]);
+    },
+  );
 });
