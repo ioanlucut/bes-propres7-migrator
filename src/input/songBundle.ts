@@ -1,3 +1,4 @@
+import { parse } from 'path';
 import { toNormalizedOutputFileName } from '../converterService.js';
 import { getCharWithMarkup } from '../core.js';
 import { getMatchingGroup } from '../proPresenterMatchingGroupDeriver.js';
@@ -26,10 +27,21 @@ const CONTENT_HASH = /^(?!0+$)[0-9a-f]{6}$/;
 const FILE_NAME = /^(?![.\s])[^/\\:\p{C}\p{Zl}\p{Zp}]*[^/\\:\p{C}\s]\.txt$/u;
 const MAX_FILE_NAME_BYTES = 255;
 
-const UNSAFE_TEXT_CHARACTER = /(?!\n)[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u;
-// The converter inserts text into its RTF template as it is, so these would
-// become RTF commands or replacement patterns.
-const RTF_OR_REPLACEMENT_SYNTAX = /[\\{}]|\$[$&`']/;
+// The RTF template declares Windows-1252, so other characters than ASCII must
+// be escaped, and the converter escapes only these.
+const ESCAPED_CHARACTERS = 'ÂâĂăÎîȘșȚț”„’‘';
+const UNSUPPORTED_TEXT = new RegExp(
+  [
+    `[^\\n -~${ESCAPED_CHARACTERS}]`,
+    // The digit would become part of the escape before it.
+    `[${ESCAPED_CHARACTERS}]\\d`,
+    // The converter inserts these as they are, as RTF commands or as
+    // replacement patterns.
+    '[\\\\{}]',
+    "\\$[$&`']",
+  ].join('|'),
+  'u',
+);
 
 const toSectionCode = (value: unknown, path: string) =>
   toMatchingString(
@@ -44,10 +56,9 @@ const toSectionText = (value: unknown, path: string) => {
     typeof value === 'string' &&
       value !== '' &&
       value === value.trim() &&
-      !UNSAFE_TEXT_CHARACTER.test(value) &&
-      !RTF_OR_REPLACEMENT_SYNTAX.test(value),
+      !UNSUPPORTED_TEXT.test(value),
     path,
-    'must be text with \\n line breaks, without surrounding whitespace, control characters or RTF syntax',
+    'must be text without surrounding whitespace that the RTF template supports',
   );
   return value;
 };
@@ -164,10 +175,17 @@ export const parseSongBundle = (value: unknown): ReleasableSong[] => {
     (index) => `songs[${index}].id`,
     'must be unique',
   );
-  assertUniqueAt(
-    songs.map(({ fileName }) => toNormalizedOutputFileName(fileName)),
-    (index) => `songs[${index}].fileName`,
-    'must give a different output name, ignoring case and Unicode composition',
+  // The presentation computers compare both the `.pro` name and the name without
+  // it, and their lower case can differ, as for a Greek final sigma.
+  [
+    toNormalizedOutputFileName,
+    (fileName: string) => parse(fileName).name.normalize('NFC').toLowerCase(),
+  ].forEach((toComparedName) =>
+    assertUniqueAt(
+      songs.map(({ fileName }) => toComparedName(fileName)),
+      (index) => `songs[${index}].fileName`,
+      'must give a different output name, ignoring case and Unicode composition',
+    ),
   );
 
   return songs;

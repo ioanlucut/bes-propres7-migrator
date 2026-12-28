@@ -12,6 +12,7 @@ import {
 import { Presentation } from '../../proto/presentation.js';
 import type { createGDriveClient } from '../gDriveClient.js';
 import { runDeploy } from './runDeploy.js';
+import { toSafeErrorMessage } from './safeErrorMessage.js';
 
 type CreateRequest = {
   requestBody: { name: string; parents: string[] };
@@ -400,6 +401,171 @@ describe('runDeploy', () => {
     });
   });
 
+  it.each(['America/New_York', 'UTC', 'europe/bucharest', 'utc'])(
+    'rejects %j when the process runs in Europe/Bucharest',
+    async (TZ) => {
+      await expect(
+        deploy(toArgs({ target: 'gdrive' }), { ...REMOTE_ENV, TZ }),
+      ).rejects.toThrow('TZ must be');
+      expectNoEffects();
+    },
+  );
+
+  describe('output', () => {
+    // Every value is valid and recognizable, so any leak shows up.
+    const PRIVATE_ID = 'SecretSongLeaked111111';
+    const PRIVATE_HASH = 'beefed';
+    const OLD_ID = 'SecretSongLeaked222222';
+    const PRIVATE_BUNDLE = {
+      version: 1,
+      songs: [
+        {
+          fileName: 'Secret changed name.txt',
+          id: PRIVATE_ID,
+          contentHash: PRIVATE_HASH,
+          title: 'Secret title',
+          sections: [{ id: 'v1', text: 'Secret text' }],
+          sequence: ['v1'],
+        },
+      ],
+    };
+    const PREVIOUS_MANIFEST = {
+      updatedOn: PREVIOUS_DIR,
+      inventory: [
+        { id: OLD_ID, fileName: 'Secret old name.txt', contentHash: 'dadb0d' },
+      ],
+    };
+    const LEAK = /secret|leaked|beefed|dadb0d|ANY_CLIENT|ANY_REFRESH/i;
+
+    let input: string;
+    let output: string[];
+
+    const deployAndReport = async (
+      args: string[],
+      env: Record<string, string> = LOCAL_ENV,
+    ) => {
+      try {
+        await deploy(args, env);
+      } catch (error) {
+        output.push(toSafeErrorMessage(error));
+      }
+      return output.join('\n');
+    };
+
+    beforeEach(() => {
+      input = writeInput('bundle.json', JSON.stringify(PRIVATE_BUNDLE));
+      output = [];
+      (['log', 'info', 'warn', 'error'] as const).forEach((method) =>
+        jest.spyOn(console, method).mockImplementation((...values) => {
+          output.push(...values.map(String));
+        }),
+      );
+    });
+
+    it.each([
+      ['a full', false],
+      ['an incremental', true],
+    ])('holds no song data after %s Drive release', async (_case, hasOld) => {
+      if (hasOld) {
+        previousManifest = mockPreviousRelease(PREVIOUS_MANIFEST.inventory);
+      }
+
+      const text = await deployAndReport(
+        toArgs({ target: 'gdrive', input }),
+        REMOTE_ENV,
+      );
+
+      expect(text).toBe(
+        `Finished the gdrive release ${DEPLOYMENT_DIR} of a library with 1 song(s).`,
+      );
+      expect(uploads.map(({ name }) => name)).toContain(
+        'Secret changed name.pro',
+      );
+      expect(uploads.some(({ name }) => name === 'songsToBeDeleted.json')).toBe(
+        hasOld,
+      );
+    });
+
+    it('holds no song data after an incremental local release', async () => {
+      fs.mkdirSync(path.join(outDir, PREVIOUS_DIR), { recursive: true });
+      fs.writeFileSync(
+        path.join(outDir, PREVIOUS_DIR, 'manifest.json'),
+        JSON.stringify(PREVIOUS_MANIFEST),
+      );
+
+      expect(await deployAndReport(toArgs({ input }))).toBe(
+        `Finished the local release ${DEPLOYMENT_DIR} of a library with 1 song(s).`,
+      );
+      expect(listStaging()).toContain('Secret changed name.pro');
+    });
+
+    it.each([
+      [{ status: 403 }, '403'],
+      [{ code: '404' }, '404'],
+      [{ code: 'ECONNRESET' }, 'ECONNRESET'],
+      [{ code: 'SECRET_LEAKED' }, 'unknown cause'],
+      [{}, 'unknown cause'],
+    ])('reports a Drive failure with %j only as %s', async (details, cause) => {
+      mockListFiles.mockRejectedValue(
+        Object.assign(new Error('Secret ANY_CLIENT_SECRET'), details, {
+          config: { headers: { authorization: 'Secret' } },
+        }),
+      );
+
+      const text = await deployAndReport(
+        toArgs({ target: 'gdrive', input }),
+        REMOTE_ENV,
+      );
+
+      expect(text).toContain(`The release failed (${cause}).`);
+      expect(text).not.toMatch(LEAK);
+    });
+
+    it.each<[string, () => string[], string]>([
+      [
+        'an unexpected argument',
+        () => [...toArgs(), 'Secret name.txt'],
+        'An option is unknown',
+      ],
+      [
+        'an unknown option',
+        () => [...toArgs(), '--secret'],
+        'An option is unknown',
+      ],
+      [
+        'an option without its value',
+        () => [...toArgs({ target: undefined }), '--target'],
+        "Option '--target <value>' argument missing",
+      ],
+      [
+        'a missing file',
+        () => toArgs({ input: path.join(tempDir, 'Secret.json') }),
+        '--input cannot be read (ENOENT)',
+      ],
+      [
+        'invalid JSON',
+        () => toArgs({ input: writeInput('bad.json', '{"Secret') }),
+        '--input must be a UTF-8 JSON file',
+      ],
+      [
+        'an invalid field',
+        () =>
+          toArgs({
+            input: writeInput(
+              'bad.json',
+              JSON.stringify({ version: 1, songs: [{ Secret: 'Secret' }] }),
+            ),
+          }),
+        'songs[0] must have exactly',
+      ],
+    ])('explains %s without its value', async (_case, getArgs, message) => {
+      const text = await deployAndReport(getArgs());
+
+      expect(text).toContain(message);
+      expect(text).not.toMatch(LEAK);
+    });
+  });
+
   // Only a real process shows that the script reads no `.env` file.
   describe('npm run deploy', () => {
     const run = (args: string[], env: Record<string, string> = {}) =>
@@ -438,6 +604,68 @@ describe('runDeploy', () => {
         expect(status).toBe(1);
         expect(stderr).toContain('TZ must be');
         expect(fs.existsSync(outDir)).toBe(false);
+      },
+      CLI_TIMEOUT_MS,
+    );
+
+    it.each(['europe/bucharest', 'utc'])(
+      'stages nothing for the wrong case in %s',
+      (TZ) => {
+        const { status, stderr } = run(toArgs(), { TZ });
+
+        expect(status).toBe(1);
+        expect(stderr).toContain('TZ must be');
+        expect(fs.existsSync(outDir)).toBe(false);
+      },
+      CLI_TIMEOUT_MS,
+    );
+
+    it.each(['Asia/Tokyo', 'US/Pacific', 'Asia/Kolkata', 'GMT'])(
+      'uses the time and year of %s',
+      (TZ) => {
+        const now = () =>
+          new Intl.DateTimeFormat('sv-SE', {
+            timeZone: TZ,
+            dateStyle: 'short',
+            timeStyle: 'medium',
+          })
+            .format(jest.getRealSystemTime())
+            .replace(' ', '-');
+
+        const before = now();
+        const { status } = run(toArgs(), { TZ });
+        const after = now();
+
+        expect(status).toBe(0);
+        const [deploymentDir] = fs.readdirSync(outDir);
+        expect([before, deploymentDir, after].sort()).toEqual([
+          before,
+          deploymentDir,
+          after,
+        ]);
+        expect(
+          Presentation.decode(
+            fs.readFileSync(path.join(outDir, deploymentDir, EXAMPLE_FILES[0])),
+          ).ccli?.copyrightYear,
+        ).toBe(Number(deploymentDir.slice(0, 4)));
+      },
+      CLI_TIMEOUT_MS,
+    );
+
+    it(
+      'withholds the content of a damaged previous manifest',
+      () => {
+        fs.mkdirSync(path.join(outDir, PREVIOUS_DIR), { recursive: true });
+        fs.writeFileSync(
+          path.join(outDir, PREVIOUS_DIR, 'manifest.json'),
+          'Secret name',
+        );
+
+        const { status, stdout, stderr } = run(toArgs(), LOCAL_ENV);
+
+        expect(status).toBe(1);
+        expect(stderr).toContain('The release failed (unknown cause).');
+        expect(stdout + stderr).not.toMatch(/Secret|Lantern|Bells|\bat .*:\d/);
       },
       CLI_TIMEOUT_MS,
     );

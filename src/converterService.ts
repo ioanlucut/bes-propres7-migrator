@@ -5,7 +5,7 @@ import recursive from 'recursive-readdir';
 import { compileSong } from './compileSong.js';
 import { Config } from './proPresenter7SongConverter.js';
 import { DS_STORE_FILE, PRO_EXTENSION } from './constants.js';
-import { getClosestVersionedDir, getVersionedDir } from './core.js';
+import { getClosestVersionedDir, getVersionedDir, type Log } from './core.js';
 import {
   ConvertedFileStats,
   DeployableSong,
@@ -95,6 +95,7 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
   songsToGenerate: ReleasableSong[],
   dir: string,
   config: Config,
+  log: Log = console.log,
 ) => {
   assertUniqueOutputFileNames(songsToGenerate);
 
@@ -104,9 +105,7 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
 
     fs.writeFileSync(songFilePath, compileSong(song, config));
 
-    console.log(
-      `Successfully converted "${songFilePath}" in the "${dir}" directory.`,
-    );
+    log(`Successfully converted "${songFilePath}" in the "${dir}" directory.`);
 
     return {
       songFileName,

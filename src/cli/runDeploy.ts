@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 import { parseArgs } from 'util';
+import { getVersionedDir } from '../core.js';
 import type { createGDriveClient } from '../gDriveClient.js';
 import { parsePresentationConfig } from '../input/presentationConfig.js';
 import { parseSongBundle } from '../input/songBundle.js';
-import { assertInput } from '../input/validation.js';
+import { assertInput, InputError } from '../input/validation.js';
 import { releaseSongsLocally, releaseSongsToGDrive } from '../releaseSongs.js';
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -60,23 +61,34 @@ const parseOptions = (args: string[]) => {
   return { inputPath, configPath, outDir, target, force };
 };
 
-const isTimeZoneName = (timeZone: string) => {
+const toCanonicalTimeZone = (timeZone: string) => {
   try {
-    Intl.DateTimeFormat('en', { timeZone });
-    // Names only, because `TZ` and `Intl` disagree on offsets such as `+02:00`.
-    return /^[A-Z]/i.test(timeZone);
+    return Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone;
   } catch {
-    return false;
+    return undefined;
   }
 };
 
-// Node.js replaces an unknown zone silently, which would change folder names.
-const assertTimeZone = ({ TZ = '' }: Env) =>
+/** The zone that `Date` uses, or nothing when Node.js did not recognize `TZ`. */
+const getProcessTimeZone = () => {
+  const { timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  // Node.js reports `GMT` as an offset, but resolves the name to `UTC`.
+  return timeZone === '+00:00' ? 'UTC' : timeZone;
+};
+
+// `Intl` accepts any case, but the process does not. Aliases resolve to the
+// same zone in both, so only a differently written canonical name is checked.
+const assertTimeZone = ({ TZ = '' }: Env) => {
+  const timeZone = toCanonicalTimeZone(TZ);
+
   assertInput(
-    isTimeZoneName(TZ),
+    timeZone !== undefined &&
+      timeZone === getProcessTimeZone() &&
+      (TZ === timeZone || TZ.toLowerCase() !== timeZone.toLowerCase()),
     'TZ',
-    'must be set to a time zone name such as Europe/Bucharest',
+    'must be the exact name of the time zone of this process, such as Europe/Bucharest',
   );
+};
 
 const readGDriveSettings = (env: Env) => {
   const getRequired = (name: string) => {
@@ -108,15 +120,25 @@ const readGDriveSettings = (env: Env) => {
 };
 
 const readJson = (filePath: string, flag: string): unknown => {
-  const bytes = fs.readFileSync(filePath);
+  let bytes: Buffer;
+
+  try {
+    bytes = fs.readFileSync(filePath);
+  } catch (error) {
+    throw new InputError(
+      `${flag} cannot be read (${(error as NodeJS.ErrnoException).code}).`,
+    );
+  }
 
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch {
     // The original error can quote song text.
-    throw new Error(`${flag} must be a UTF-8 JSON file.`);
+    throw new InputError(`${flag} must be a UTF-8 JSON file.`);
   }
 };
+
+const discardMessage = () => undefined;
 
 /** Validates everything before the first output folder or Drive request. */
 export const runDeploy = async ({
@@ -142,17 +164,22 @@ export const runDeploy = async ({
     ),
     baseLocalDir: outDir,
     startedAt,
+    // The messages of a release name songs, which can be private.
+    log: discardMessage,
   };
 
-  if (!gDriveSettings) {
+  if (gDriveSettings) {
+    const { rootFolderId, credentials } = gDriveSettings;
+    await releaseSongsToGDrive({
+      ...release,
+      gDrive: { getClient: () => createDriveClient(credentials), rootFolderId },
+      force,
+    });
+  } else {
     await releaseSongsLocally(release);
-    return;
   }
 
-  const { rootFolderId, credentials } = gDriveSettings;
-  await releaseSongsToGDrive({
-    ...release,
-    gDrive: { getClient: () => createDriveClient(credentials), rootFolderId },
-    force,
-  });
+  console.log(
+    `Finished the ${target} release ${getVersionedDir(startedAt)} of a library with ${release.songs.length} song(s).`,
+  );
 };

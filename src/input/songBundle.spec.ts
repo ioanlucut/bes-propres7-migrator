@@ -3,6 +3,7 @@ import {
   readExampleBundle,
 } from '../../mocks/exampleChurch.js';
 import { parseSong } from '../songsParser.js';
+import { convertToRtf } from '../txtToRtfConverter.js';
 import { parseSongBundle } from './songBundle.js';
 
 const PRIVATE_VALUE = 'PRIVATE_VALUE';
@@ -219,6 +220,20 @@ describe('parseSongBundle', () => {
     ).toThrow('songs[1].fileName must give a different output name');
   });
 
+  // The presentation Mac compares names without `.pro`, and a sigma has another
+  // lower case at the end of a word than before `.pro`.
+  it.each([
+    ['without the extension', 'ΟΣ.txt', 'ος.txt'],
+    ['with the extension', 'ΟΣ.txt', 'οσ.txt'],
+  ])('rejects names that collide only %s', (_case, first, second) => {
+    expect(() =>
+      parseEdited(({ songs }) => {
+        songs[0].fileName = first;
+        songs[1].fileName = second;
+      }),
+    ).toThrow('songs[1].fileName must give a different');
+  });
+
   it.each<[string, (bundle: JsonBundle) => void, string]>([
     ['another version', (b) => (b.version = 2), 'version must be 1'],
     ['a version string', (b) => (b.version = '1'), 'version must be 1'],
@@ -347,6 +362,67 @@ describe('parseSongBundle', () => {
         songs[0].sections[2].text = text;
       }),
     ).toThrow('songs[0].sections[2].text must be');
+  });
+
+  describe('slide text', () => {
+    const PRINTABLE_ASCII = Array.from({ length: 95 }, (_, index) =>
+      String.fromCharCode(32 + index),
+    )
+      .filter((character) => !'\\{}'.includes(character))
+      .join('')
+      .trim();
+
+    const parseText = (text: string) =>
+      parseEdited(({ songs }) => {
+        songs[0].sections[0].text = text;
+      })[0].song.verses[0].content;
+
+    const getRtfBody = (text: string) =>
+      convertToRtf(text).split('\\cb3 ')[1].replace(/}\n$/, '');
+
+    it.each([
+      ['Â', '\\uc0\\u194'],
+      ['â', '\\uc0\\u226'],
+      ['Ă', '\\uc0\\u258'],
+      ['ă', '\\uc0\\u259'],
+      ['Î', '\\uc0\\u206'],
+      ['î', '\\uc0\\u238'],
+      ['Ș', '\\uc0\\u536'],
+      ['ș', '\\uc0\\u537'],
+      ['Ț', '\\uc0\\u538'],
+      ['ț', '\\uc0\\u539'],
+      ['”', '\\uc0\\u8221'],
+      ['„', '\\uc0\\u8222'],
+      ['’', '\\uc0\\u8217'],
+      ['‘', '\\uc0\\u8216'],
+    ])('accepts %s, but not right before a digit', (character, escaped) => {
+      const text = `1${character}a${character} 2${character}\n3${character}-${character}`;
+
+      expect(getRtfBody(parseText(text))).toBe(
+        `1${escaped}a${escaped}  2${escaped}\\\n3${escaped}-${escaped}`,
+      );
+      ['0', '9'].forEach((digit) => {
+        // The digit would extend the number of the RTF escape.
+        expect(getRtfBody(`${character}${digit}`)).toBe(`${escaped}${digit}`);
+        expect(() => parseText(`a${character}${digit}`)).toThrow(
+          'songs[0].sections[0].text must be',
+        );
+      });
+    });
+
+    it('accepts every other printable ASCII character unchanged', () => {
+      expect(getRtfBody(parseText(PRINTABLE_ASCII))).toBe(PRINTABLE_ASCII);
+    });
+
+    it.each(['é', 'ş', 'ţ', '“', '–', '…', '\u00a0', 'Ω', '😀', 'a\u0306'])(
+      'rejects %j, which the RTF header cannot represent',
+      (character) => {
+        expect(getRtfBody(character)).toContain(character);
+        expect(() => parseText(`Any${character}text`)).toThrow(
+          'songs[0].sections[0].text must be',
+        );
+      },
+    );
   });
 
   it.each([undefined, null, [], 'text', 1])(

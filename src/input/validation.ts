@@ -1,12 +1,16 @@
-// Messages name the position of a problem and never the value, because song
-// text, names and IDs can be private.
+/**
+ * An error whose message is safe to print: it names the position of a problem
+ * and never the value, because song text, names and IDs can be private.
+ */
+export class InputError extends Error {}
+
 export const assertInput: (
   condition: boolean,
   path: string,
   requirement: string,
 ) => asserts condition = (condition, path, requirement) => {
   if (!condition) {
-    throw new Error(`${path} ${requirement}.`);
+    throw new InputError(`${path} ${requirement}.`);
   }
 };
 

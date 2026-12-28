@@ -13,6 +13,7 @@ import {
 } from './constants.js';
 import {
   getVersionedDir,
+  type Log,
   logFileWithLinkInConsole,
   logProcessingFile,
   parseDateFromVersionedDir,
@@ -40,6 +41,8 @@ export type ReleaseInput = {
   baseLocalDir: string;
   /** Names the release folder and decides which previous one is the closest. */
   startedAt: Date;
+  /** Receives every message, including song names, IDs and hashes. */
+  log?: Log;
 };
 
 export type GDriveTarget = {
@@ -131,15 +134,15 @@ const planIncrementalRelease = (
   };
 };
 
-const readLocalManifest = (manifestFilePath: string) => {
-  console.log(`Previous deployment manifest file path: ${manifestFilePath}.`);
+const readLocalManifest = (manifestFilePath: string, log: Log) => {
+  log(`Previous deployment manifest file path: ${manifestFilePath}.`);
 
   const manifest = JSON.parse(
     fs.readFileSync(manifestFilePath).toString(),
   ) as SongsInventoryManifest;
 
-  logProcessingFile(manifestFilePath, 'Previous manifest inspection');
-  logFileWithLinkInConsole(manifestFilePath);
+  logProcessingFile(manifestFilePath, 'Previous manifest inspection', log);
+  logFileWithLinkInConsole(manifestFilePath, log);
 
   return manifest;
 };
@@ -150,6 +153,7 @@ export const releaseSongsLocally = async ({
   config,
   baseLocalDir,
   startedAt,
+  log = console.log,
 }: ReleaseInput) => {
   const manifest = await createManifest(songs, getVersionedDir(startedAt));
   const { versionedDir, deploymentDate, stagingDir } = stageManifest(
@@ -163,10 +167,10 @@ export const releaseSongsLocally = async ({
     .map((deploymentDir) => withDeploymentDate({ deploymentDir }));
 
   if (isEmpty(previousDeployments)) {
-    console.log(
+    log(
       `No previous deployment found in "${baseLocalDir}". Skip incremental deployments by doing a full deployment. Please proceed with a full manual import in PP7.`,
     );
-    getConvertedAndWrittenToLocalOutDirSongs(songs, stagingDir, config);
+    getConvertedAndWrittenToLocalOutDirSongs(songs, stagingDir, config, log);
 
     return;
   }
@@ -181,21 +185,27 @@ export const releaseSongsLocally = async ({
           getPreviousDeploymentDirectory(deploymentDate, previousDeployments),
           MANIFEST_FILE_NAME,
         ),
+        log,
       ),
     );
 
   if (!hasChanges) {
-    console.log(
+    log(
       `Skip incremental local deployments as no changes have been found between the last two versions.`,
     );
 
     return;
   }
 
-  getConvertedAndWrittenToLocalOutDirSongs(changedSongs, stagingDir, config);
+  getConvertedAndWrittenToLocalOutDirSongs(
+    changedSongs,
+    stagingDir,
+    config,
+    log,
+  );
 
   if (!isEmpty(toBeRemovedFileNames)) {
-    console.log(
+    log(
       `The following songs have been removed: ${toBeRemovedFileNames} manually.`,
     );
   }
@@ -209,6 +219,7 @@ export const releaseSongsToGDrive = async ({
   startedAt,
   gDrive,
   force,
+  log = console.log,
 }: ReleaseInput & { gDrive: GDriveTarget; force: boolean }) => {
   const { rootFolderId } = gDrive;
   const manifest = await createManifest(songs, getVersionedDir(startedAt));
@@ -224,7 +235,7 @@ export const releaseSongsToGDrive = async ({
   const isAFirstDeployment = isEmpty(previousDeployments);
 
   if (isAFirstDeployment || force) {
-    console.log(
+    log(
       isAFirstDeployment
         ? `[Remote]: No previous deployment found in. Skip incremental deployments by doing a full deployment. Please proceed with applying the theme.`
         : `[Remote]: Force release of all songs from GH. Skip incremental deployments by doing a full deployment. Please proceed with applying the theme.`,
@@ -232,9 +243,11 @@ export const releaseSongsToGDrive = async ({
     await uploadAssetsToGDrive(
       client,
       rootFolderId,
-      getConvertedAndWrittenToLocalOutDirSongs(songs, stagingDir, config),
+      getConvertedAndWrittenToLocalOutDirSongs(songs, stagingDir, config, log),
       versionedDir,
       manifestFilePath,
+      undefined,
+      log,
     );
 
     return;
@@ -255,7 +268,7 @@ export const releaseSongsToGDrive = async ({
     );
 
   if (!hasChanges) {
-    console.log(
+    log(
       `[Remote]: Skip incremental local deployments as no changes have been found between the last two versions.`,
     );
 
@@ -268,16 +281,22 @@ export const releaseSongsToGDrive = async ({
   );
   fs.writeFileSync(obsoleteSongsFilePath, JSON.stringify(toBeRemovedFileNames));
 
-  console.log(chalk.green(JSON.stringify(versionedDir)));
-  console.log(chalk.green(JSON.stringify(newOrUpdatedSongs)));
-  console.log(chalk.red(JSON.stringify(toBeRemovedFileNames)));
+  log(chalk.green(JSON.stringify(versionedDir)));
+  log(chalk.green(JSON.stringify(newOrUpdatedSongs)));
+  log(chalk.red(JSON.stringify(toBeRemovedFileNames)));
 
   await uploadAssetsToGDrive(
     client,
     rootFolderId,
-    getConvertedAndWrittenToLocalOutDirSongs(changedSongs, stagingDir, config),
+    getConvertedAndWrittenToLocalOutDirSongs(
+      changedSongs,
+      stagingDir,
+      config,
+      log,
+    ),
     versionedDir,
     manifestFilePath,
     obsoleteSongsFilePath,
+    log,
   );
 };

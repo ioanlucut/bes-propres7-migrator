@@ -1,7 +1,7 @@
 import fs from 'fs';
 import pMap from 'p-map';
 import type { drive_v3 } from '@googleapis/drive';
-import { logProcessingFile } from './core.js';
+import { type Log, logProcessingFile } from './core.js';
 import { ConvertedFileStats, SongsInventoryManifest } from './types.js';
 import assert from 'node:assert';
 import lodash from 'lodash';
@@ -24,6 +24,7 @@ export const uploadAssetsToGDrive = async (
   versionedDir: string,
   localManifestFilePath: string,
   localObsoleteSongsFilePath?: string,
+  log: Log = console.log,
 ) => {
   // ---
   // New GDrive folder
@@ -88,7 +89,11 @@ export const uploadAssetsToGDrive = async (
       { concurrency: 5, stopOnError: true },
     )
   ).forEach(({ data }) => {
-    logProcessingFile(data.name as string, 'Uploaded successfully to GDrive.');
+    logProcessingFile(
+      data.name as string,
+      'Uploaded successfully to GDrive.',
+      log,
+    );
   });
 };
 

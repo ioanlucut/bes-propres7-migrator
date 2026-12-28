@@ -1,5 +1,6 @@
 import { createGDriveClient } from '../gDriveClient.js';
 import { runDeploy } from './runDeploy.js';
+import { toSafeErrorMessage } from './safeErrorMessage.js';
 
 try {
   await runDeploy({
@@ -8,7 +9,6 @@ try {
     createDriveClient: createGDriveClient,
   });
 } catch (error) {
-  // Only the message, because a Drive error object can hold credentials.
-  console.error(error instanceof Error ? error.message : 'Unknown error.');
+  console.error(toSafeErrorMessage(error));
   process.exitCode = 1;
 }
