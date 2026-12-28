@@ -36,7 +36,7 @@ converterService.getBasicDeploymentInfo
             └──── getSongDiffFromManifest ───┘
                             │
                             ▼
-  proPresenter7SongConverter → Presentation.encode() → <LOCAL_OUT_DIR>/<timestamp>/*.pro
+  compileSong → .pro bytes → <LOCAL_OUT_DIR>/<timestamp>/*.pro
                             │
                             ▼  remote mode only
   gDriveService.uploadAssetsToGDrive → new Drive folder <timestamp>/
@@ -47,6 +47,7 @@ converterService.getBasicDeploymentInfo
 | [`songsParser.ts`](../src/songsParser.ts)                                                                                                                                                | Splits a `.txt` song into title, metadata, sequence and sections, and rejects sections missing from the sequence. |
 | [`proPresenterMatchingGroupDeriver.ts`](../src/proPresenterMatchingGroupDeriver.ts), [`proPresenterMatchingSubGroupLabelDeriver.ts`](../src/proPresenterMatchingSubGroupLabelDeriver.ts) | Map a section code such as `c2` or `v1.2` to its ProPresenter group (`Chorus 2`) and slide label (`2/2`).         |
 | [`proPresenter7SongConverter.ts`](../src/proPresenter7SongConverter.ts)                                                                                                                  | Builds the protobuf `Presentation`; see [ProPresenter format](propresenter-format.md).                            |
+| [`compileSong.ts`](../src/compileSong.ts)                                                                                                                                                | Compiles one parsed song and its `Config` to `.pro` bytes, without files, network, clock or environment.          |
 | [`txtToRtfConverter.ts`](../src/txtToRtfConverter.ts)                                                                                                                                    | Renders section text into the RTF template, escaping Romanian characters.                                         |
 | [`converterService.ts`](../src/converterService.ts)                                                                                                                                      | Shared deploy steps: reading songs, the manifest, the diff and writing `.pro` files.                              |
 | [`localConverterRunner.ts`](../src/localConverterRunner.ts), [`gDriveConverterRunner.ts`](../src/gDriveConverterRunner.ts)                                                               | The two deploy modes.                                                                                             |

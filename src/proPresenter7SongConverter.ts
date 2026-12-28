@@ -60,6 +60,10 @@ export type Config = {
   refMacroName: string;
 };
 
+export type ConverterDependencies = {
+  createUuid: () => string;
+};
+
 const INTRO_SLIDE_NAME = 'Slide config';
 const INTRO_SLIDE_LABEL = 'Blank';
 
@@ -147,15 +151,18 @@ const createTextFromSection = (verse: string, config: Config) =>
     rtfData: Buffer.from(convertToRtf(verse), ENCODING),
   });
 
-const createEmptySmartIntroCue = (config: Config) => {
+const createEmptySmartIntroCue = (
+  config: Config,
+  dependencies: ConverterDependencies,
+) => {
   const cueUUID = UUID.create({
-    string: randomUUID(),
+    string: dependencies.createUuid(),
   });
 
   const slideElement = Slide_Element.create({
     element: Graphics_Element.create({
       uuid: UUID.create({
-        string: randomUUID(),
+        string: dependencies.createUuid(),
       }),
       fill: Graphics_Fill.create({
         color: Color.create(TRANSPARENT_COLOR),
@@ -179,7 +186,7 @@ const createEmptySmartIntroCue = (config: Config) => {
     presentation: PresentationSlide.create({
       baseSlide: Slide.create({
         uuid: UUID.create({
-          string: randomUUID(),
+          string: dependencies.createUuid(),
         }),
         drawsBackgroundColor: false,
         size: Graphics_Size.create(config.graphicSize),
@@ -190,7 +197,7 @@ const createEmptySmartIntroCue = (config: Config) => {
 
   const presentationAction = Action.create({
     uuid: UUID.create({
-      string: randomUUID(),
+      string: dependencies.createUuid(),
     }),
     label: Action_Label.create({
       text: 'Click me!',
@@ -202,13 +209,13 @@ const createEmptySmartIntroCue = (config: Config) => {
   });
 
   const groupUUID = UUID.create({
-    string: randomUUID(),
+    string: dependencies.createUuid(),
   });
 
   const macroAction = Action.create({
     name: config.refMacroName,
     uuid: UUID.create({
-      string: randomUUID(),
+      string: dependencies.createUuid(),
     }),
     isEnabled: true,
     slide,
@@ -244,15 +251,16 @@ const createEmptySmartIntroCue = (config: Config) => {
 const processVerse = (
   { content, sectionGroup, subSectionLabel }: Section,
   config: Config,
+  dependencies: ConverterDependencies,
 ) => {
   const cueUUID = UUID.create({
-    string: randomUUID(),
+    string: dependencies.createUuid(),
   });
 
   const slideElement = Slide_Element.create({
     element: Graphics_Element.create({
       uuid: UUID.create({
-        string: randomUUID(),
+        string: dependencies.createUuid(),
       }),
       fill: Graphics_Fill.create({
         color: TRANSPARENT_COLOR,
@@ -275,7 +283,7 @@ const processVerse = (
     presentation: PresentationSlide.create({
       baseSlide: Slide.create({
         uuid: UUID.create({
-          string: randomUUID(),
+          string: dependencies.createUuid(),
         }),
         drawsBackgroundColor: false,
         size: Graphics_Size.create(config.graphicSize),
@@ -286,7 +294,7 @@ const processVerse = (
 
   const action = Action.create({
     uuid: UUID.create({
-      string: randomUUID(),
+      string: dependencies.createUuid(),
     }),
     isEnabled: true,
     slide,
@@ -300,7 +308,7 @@ const processVerse = (
   });
 
   const groupUUID = UUID.create({
-    string: randomUUID(),
+    string: dependencies.createUuid(),
   });
 
   const cue = Cue.create({
@@ -324,11 +332,12 @@ const processVerse = (
 export const convertSongToProPresenter7 = (
   song: Song,
   config: Config,
+  dependencies: ConverterDependencies = { createUuid: randomUUID },
 ): Presentation => {
   const { verses, title, sequence } = song;
 
   const presentationUUId = UUID.create({
-    string: randomUUID(),
+    string: dependencies.createUuid(),
   });
 
   const songConfigHashMap = {} as Record<
@@ -340,7 +349,7 @@ export const convertSongToProPresenter7 = (
   >;
 
   const slidesConfig = verses.map((verse) => {
-    const { cue, cueGroup } = processVerse(verse, config);
+    const { cue, cueGroup } = processVerse(verse, config, dependencies);
 
     songConfigHashMap[verse.sectionIdentifier] = { cue, cueGroup };
 
@@ -348,11 +357,11 @@ export const convertSongToProPresenter7 = (
   });
 
   const arrangementUUID = UUID.create({
-    string: randomUUID(),
+    string: dependencies.createUuid(),
   });
 
   const { cue: introConfigCue, cueGroup: introConfigCueGroup } =
-    createEmptySmartIntroCue(config);
+    createEmptySmartIntroCue(config, dependencies);
 
   const arrangements = [
     Presentation_Arrangement.create({

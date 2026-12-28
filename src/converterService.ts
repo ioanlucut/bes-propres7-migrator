@@ -2,11 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import { isEmpty, isEqual } from 'lodash';
 import recursive from 'recursive-readdir';
-import { Presentation } from '../proto/presentation';
-import {
-  Config,
-  convertSongToProPresenter7,
-} from './proPresenter7SongConverter';
+import { compileSong } from './compileSong';
+import { Config } from './proPresenter7SongConverter';
 import {
   DS_STORE_FILE,
   MANIFEST_FILE_NAME,
@@ -111,15 +108,10 @@ export const getConvertedAndWrittenToLocalOutDirSongs = (
   assertUniqueOutputFileNames(songsToGenerate);
 
   return songsToGenerate.map(({ fileName, song }) => {
-    const songInProPresenter7Format = convertSongToProPresenter7(song, config);
-
     const songFileName = toOutputProFileName(fileName);
     const songFilePath = path.join(dir, songFileName);
 
-    fs.writeFileSync(
-      songFilePath,
-      Buffer.from(Presentation.encode(songInProPresenter7Format).finish()),
-    );
+    fs.writeFileSync(songFilePath, compileSong(song, config));
 
     console.log(
       `Successfully converted "${songFilePath}" in the "${dir}" directory.`,

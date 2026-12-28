@@ -6,13 +6,8 @@ import { parseSong } from './songsParser';
 import { SONG_WITH_SUBSECTIONS_MOCK_FILE_CONTENT } from '../mocks';
 import { Font } from '../proto/font';
 
-jest.mock('crypto', () => {
-  let index = 1;
-
-  return {
-    randomUUID: jest.fn().mockImplementation(() => `RANDOM_UUID_${index++}`),
-  };
-});
+let uuidIndex = 1;
+const SEQUENTIAL_UUIDS = { createUuid: () => `RANDOM_UUID_${uuidIndex++}` };
 
 const ANY_CONFIG = {
   arrangementName: 'BES',
@@ -160,12 +155,16 @@ Row 2-2`,
 
     it('should convert to a presentation w/ settings correctly', () => {
       expect(
-        convertSongToProPresenter7(ANY_SONG, ANY_CONFIG),
+        convertSongToProPresenter7(ANY_SONG, ANY_CONFIG, SEQUENTIAL_UUIDS),
       ).toMatchSnapshot();
     });
 
     it('should correctly encode the content to RTF', () => {
-      const actual = convertSongToProPresenter7(ANY_SONG, ANY_CONFIG);
+      const actual = convertSongToProPresenter7(
+        ANY_SONG,
+        ANY_CONFIG,
+        SEQUENTIAL_UUIDS,
+      );
 
       expect(
         actual?.cues
@@ -185,6 +184,7 @@ Row 2-2`,
         convertSongToProPresenter7(
           parseSong(SONG_WITH_SUBSECTIONS_MOCK_FILE_CONTENT),
           ANY_CONFIG,
+          SEQUENTIAL_UUIDS,
         ),
       ).toMatchSnapshot();
     });
@@ -193,6 +193,7 @@ Row 2-2`,
       const actual = convertSongToProPresenter7(
         parseSong(SONG_WITH_SUBSECTIONS_MOCK_FILE_CONTENT),
         ANY_CONFIG,
+        SEQUENTIAL_UUIDS,
       );
 
       expect(

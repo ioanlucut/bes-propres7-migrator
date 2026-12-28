@@ -100,7 +100,6 @@ The title carries a stable `id` and a `contentHash`, the sequence is the order t
 ```text
 src/                 parser, protobuf converter, local and Google Drive deploy runners
 proto/               ProPresenter 7 protobuf schemas and the generated TypeScript
-rtfs/                RTF template used for slide text
 mocks/               song fixtures for the tests
 client-sync-macos/   cron sync from Google Drive to a pending folder, verified against ProPresenter
 client-sync-windows/ the same sync as a Windows scheduled task
