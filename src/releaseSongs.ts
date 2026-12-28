@@ -4,6 +4,7 @@ import path from 'path';
 import assert from 'node:assert';
 import lodash from 'lodash';
 import chalk from 'chalk';
+import type { drive_v3 } from '@googleapis/drive';
 import type { Config } from './proPresenter7SongConverter.js';
 import {
   DS_STORE_FILE,
@@ -23,7 +24,6 @@ import {
   getSongDiffFromManifest,
 } from './converterService.js';
 import {
-  type GDriveTarget,
   getExistingFoldersFromRoot,
   getPreviousManifestFileBy,
   uploadAssetsToGDrive,
@@ -42,6 +42,17 @@ export type ReleaseInput = {
   startedAt: Date;
 };
 
+export type GDriveTarget = {
+  /** Called once per release, right before its first Drive request. */
+  getClient: () => drive_v3.Drive;
+  rootFolderId: string;
+};
+
+const PATH_SEPARATOR_REGEX = /[\\/]/;
+
+const isPlainFileName = (fileName: string) =>
+  !['', '.', '..'].includes(fileName) && !PATH_SEPARATOR_REGEX.test(fileName);
+
 const createManifest = async (
   songs: ReleasableSong[],
   updatedOn: string,
@@ -56,20 +67,32 @@ const createManifest = async (
     );
   }
 
+  const songsWithPath = songs.filter(
+    ({ fileName }) => !isPlainFileName(fileName),
+  );
+
+  if (!isEmpty(songsWithPath)) {
+    throw new Error(
+      `The following songs must have plain file names without a path: ${JSON.stringify(
+        songsWithPath.map(({ fileName }) => fileName),
+      )}`,
+    );
+  }
+
   assertUniqueOutputFileNames(songs);
 
   return { inventory: await generateManifest(songs), updatedOn };
 };
 
-const stageManifest = async ({
-  songs,
-  baseLocalDir,
-  startedAt,
-}: ReleaseInput) => {
-  const versionedDir = getVersionedDir(startedAt);
+// Synchronous, so a local release can list the previous deployments before
+// another one in this process stages its own folder.
+const stageManifest = (
+  manifest: SongsInventoryManifest,
+  baseLocalDir: string,
+) => {
+  const versionedDir = manifest.updatedOn;
   const stagingDir = `${baseLocalDir}/${versionedDir}`;
   const manifestFilePath = path.join(stagingDir, MANIFEST_FILE_NAME);
-  const manifest = await createManifest(songs, versionedDir);
 
   assert(
     !fsExtra.pathExistsSync(stagingDir),
@@ -84,7 +107,6 @@ const stageManifest = async ({
     deploymentDate: parseDateFromVersionedDir(versionedDir),
     stagingDir,
     manifestFilePath,
-    manifest,
   };
 };
 
@@ -125,10 +147,17 @@ const readLocalManifest = (manifestFilePath: string) => {
 };
 
 /** Releases loaded songs into a new folder of `baseLocalDir`. */
-export const releaseSongsLocally = async (input: ReleaseInput) => {
-  const { songs, config, baseLocalDir } = input;
-  const { versionedDir, deploymentDate, stagingDir, manifest } =
-    await stageManifest(input);
+export const releaseSongsLocally = async ({
+  songs,
+  config,
+  baseLocalDir,
+  startedAt,
+}: ReleaseInput) => {
+  const manifest = await createManifest(songs, getVersionedDir(startedAt));
+  const { versionedDir, deploymentDate, stagingDir } = stageManifest(
+    manifest,
+    baseLocalDir,
+  );
 
   const previousDeployments = fsExtra
     .readdirSync(baseLocalDir)
@@ -176,22 +205,22 @@ export const releaseSongsLocally = async (input: ReleaseInput) => {
 
 /** Stages loaded songs in `baseLocalDir`, then publishes them to Google Drive. */
 export const releaseSongsToGDrive = async ({
-  gDrive,
+  songs,
+  config,
+  baseLocalDir,
+  startedAt,
+  gDrive: { getClient, rootFolderId },
   force,
-  ...input
 }: ReleaseInput & { gDrive: GDriveTarget; force: boolean }) => {
-  const { songs, config } = input;
-  const {
-    versionedDir,
-    deploymentDate,
-    stagingDir,
-    manifestFilePath,
-    manifest,
-  } = await stageManifest(input);
+  const manifest = await createManifest(songs, getVersionedDir(startedAt));
+  const { versionedDir, deploymentDate, stagingDir, manifestFilePath } =
+    stageManifest(manifest, baseLocalDir);
+  const client = getClient();
 
-  const previousDeployments = (await getExistingFoldersFromRoot(gDrive)).map(
-    ({ id, folderName: deploymentDir }) =>
-      withDeploymentDate({ id, deploymentDir }),
+  const previousDeployments = (
+    await getExistingFoldersFromRoot(client, rootFolderId)
+  ).map(({ id, folderName: deploymentDir }) =>
+    withDeploymentDate({ id, deploymentDir }),
   );
   const isAFirstDeployment = isEmpty(previousDeployments);
 
@@ -202,7 +231,8 @@ export const releaseSongsToGDrive = async ({
         : `[Remote]: Force release of all songs from GH. Skip incremental deployments by doing a full deployment. Please proceed with applying the theme.`,
     );
     await uploadAssetsToGDrive(
-      gDrive,
+      client,
+      rootFolderId,
       getConvertedAndWrittenToLocalOutDirSongs(songs, stagingDir, config),
       versionedDir,
       manifestFilePath,
@@ -222,7 +252,7 @@ export const releaseSongsToGDrive = async ({
     planIncrementalRelease(
       songs,
       manifest,
-      await getPreviousManifestFileBy(gDrive, previousDirId),
+      await getPreviousManifestFileBy(client, previousDirId),
     );
 
   if (!hasChanges) {
@@ -244,7 +274,8 @@ export const releaseSongsToGDrive = async ({
   console.log(chalk.red(JSON.stringify(toBeRemovedFileNames)));
 
   await uploadAssetsToGDrive(
-    gDrive,
+    client,
+    rootFolderId,
     getConvertedAndWrittenToLocalOutDirSongs(changedSongs, stagingDir, config),
     versionedDir,
     manifestFilePath,

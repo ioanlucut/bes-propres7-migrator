@@ -49,6 +49,22 @@ const toRow = (id: string) => ({
   contentHash: '1',
 });
 
+const AMBIENT_ENV = {
+  LOCAL_SOURCE_DIR: '/AMBIENT_SOURCE',
+  LOCAL_OUT_DIR: '/AMBIENT_OUT',
+  GDRIVE_ROOT_FOLDER_ID: 'AMBIENT_ROOT_ID',
+  GDRIVE_BES_CLIENT_ID: 'AMBIENT_CLIENT_ID',
+  GDRIVE_BES_CLIENT_SECRET: 'AMBIENT_CLIENT_SECRET',
+  GDRIVE_BES_CLIENT_REFRESH_TOKEN: 'AMBIENT_REFRESH_TOKEN',
+  CONNECT_TO_G_DRIVE: 'false',
+  FORCE_RELEASE_OF_ALL_SONGS: 'true',
+};
+
+const unsetAmbientEnv = () =>
+  Object.keys(AMBIENT_ENV).forEach((name) =>
+    Reflect.deleteProperty(process.env, name),
+  );
+
 const SONGS = [createSong('B'), createSong('A')];
 const PREVIOUS_MANIFEST = {
   updatedOn: PREVIOUS_DIR,
@@ -59,8 +75,8 @@ describe('releaseSongs', () => {
   const originalEnv = process.env;
   let baseLocalDir: string;
 
-  const listStaging = () =>
-    fs.readdirSync(path.join(baseLocalDir, DEPLOYMENT_DIR)).sort();
+  const listStaging = (dir = DEPLOYMENT_DIR) =>
+    fs.readdirSync(path.join(baseLocalDir, dir)).sort();
 
   const readStaged = (name: string) =>
     fs.readFileSync(path.join(baseLocalDir, DEPLOYMENT_DIR, name));
@@ -93,7 +109,7 @@ describe('releaseSongs', () => {
     return {
       uploads,
       queries,
-      gDrive: { getClient: () => client, rootFolderId: ROOT_ID },
+      gDrive: { getClient: jest.fn(() => client), rootFolderId: ROOT_ID },
     };
   };
 
@@ -101,14 +117,7 @@ describe('releaseSongs', () => {
     baseLocalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp7-release-'));
     process.env = {
       ...originalEnv,
-      LOCAL_SOURCE_DIR: '/AMBIENT_SOURCE',
-      LOCAL_OUT_DIR: '/AMBIENT_OUT',
-      GDRIVE_ROOT_FOLDER_ID: 'AMBIENT_ROOT_ID',
-      GDRIVE_BES_CLIENT_ID: 'AMBIENT_CLIENT_ID',
-      GDRIVE_BES_CLIENT_SECRET: 'AMBIENT_CLIENT_SECRET',
-      GDRIVE_BES_CLIENT_REFRESH_TOKEN: 'AMBIENT_REFRESH_TOKEN',
-      CONNECT_TO_G_DRIVE: 'false',
-      FORCE_RELEASE_OF_ALL_SONGS: 'true',
+      ...AMBIENT_ENV,
     };
     jest.spyOn(console, 'log').mockImplementation(jest.fn());
   });
@@ -123,13 +132,36 @@ describe('releaseSongs', () => {
   });
 
   describe('locally', () => {
-    const release = () =>
+    const release = (startedAt = STARTED_AT) =>
       releaseSongsLocally({
         songs: SONGS,
         config: deploymentConfigFixture,
         baseLocalDir,
-        startedAt: STARTED_AT,
+        startedAt,
       });
+
+    it('stages every song without any setting in the environment', async () => {
+      unsetAmbientEnv();
+
+      await release();
+
+      expect(listStaging()).toEqual([
+        'Song A.pro',
+        'Song B.pro',
+        'manifest.json',
+      ]);
+    });
+
+    it('stages every song once when two releases start together', async () => {
+      await Promise.all([release(), release(new Date(2024, 3, 9, 17, 19, 5))]);
+
+      expect(listStaging()).toEqual([
+        'Song A.pro',
+        'Song B.pro',
+        'manifest.json',
+      ]);
+      expect(listStaging('2024-04-09-17:19:05')).toEqual(['manifest.json']);
+    });
 
     it('stages loaded songs without reading any file', async () => {
       const readFileSpy = jest.spyOn(fs, 'readFileSync');
@@ -183,6 +215,51 @@ describe('releaseSongs', () => {
         force,
       });
 
+    it('publishes only changes without any setting in the environment', async () => {
+      unsetAmbientEnv();
+      const { gDrive, uploads } = createGDrive(PREVIOUS_MANIFEST);
+
+      await release(gDrive, false);
+
+      expect(uploads[0]).toEqual({ name: DEPLOYMENT_DIR, parent: ROOT_ID });
+      expect(uploads.map(({ name }) => name)).toEqual([
+        DEPLOYMENT_DIR,
+        'manifest.json',
+        'songsToBeDeleted.json',
+        'Song B.pro',
+      ]);
+    });
+
+    it.each([
+      ['a first', undefined, false],
+      ['a forced', PREVIOUS_MANIFEST, true],
+      ['an incremental', PREVIOUS_MANIFEST, false],
+      [
+        'an unchanged',
+        { inventory: SONGS.map(({ song }) => toRow(song.id)) },
+        false,
+      ],
+    ])(
+      'asks for the client once during %s release',
+      async (_case, previousManifest, force) => {
+        const { gDrive } = createGDrive(previousManifest);
+
+        await release(gDrive, force);
+
+        expect(gDrive.getClient).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('asks for no client when the staging folder exists', async () => {
+      const { gDrive } = createGDrive();
+      fs.mkdirSync(path.join(baseLocalDir, DEPLOYMENT_DIR));
+
+      await expect(release(gDrive, false)).rejects.toThrow(
+        /does exists already/,
+      );
+      expect(gDrive.getClient).not.toHaveBeenCalled();
+    });
+
     it('publishes only changes to the given root although the environment forces all', async () => {
       const { gDrive, uploads, queries } = createGDrive(PREVIOUS_MANIFEST);
 
@@ -216,23 +293,54 @@ describe('releaseSongs', () => {
   });
 
   it.each([
+    ['..Song.v2.txt', '..Song.v2.pro'],
+    ['A: Song, (live).txt', 'A: Song, (live).pro'],
+    ['Cântec.TXT', 'Cântec.pro'],
+    ['Without extension', 'Without extension'],
+  ])('accepts the plain file name "%s"', async (fileName, outputFileName) => {
+    await releaseSongsLocally({
+      songs: [createSong('A', fileName)],
+      config: deploymentConfigFixture,
+      baseLocalDir,
+      startedAt: STARTED_AT,
+    });
+
+    expect(listStaging()).toEqual([outputFileName, 'manifest.json'].sort());
+  });
+
+  it.each([
     ['has no ID', createSong(''), /missing an ID/],
     ['has a duplicate ID', createSong('A', 'Other.txt'), /duplicates: A/],
     ['has a colliding name', createSong('C', 'song a.TXT'), /Duplicate output/],
+    ...[
+      '../outside.txt',
+      './Song A.txt',
+      'nested/Song C.txt',
+      '/Song C.txt',
+      '..\\outside.txt',
+      'nested\\Song C.txt',
+      '.',
+      '..',
+      '',
+    ].map((fileName): [string, ReleasableSong, RegExp] => [
+      `is named "${fileName}"`,
+      createSong('C', fileName),
+      /plain file names/,
+    ]),
   ])('refuses to stage when a song %s', async (_case, song, message) => {
     const input = {
       songs: [...SONGS, song],
       config: deploymentConfigFixture,
-      baseLocalDir,
+      baseLocalDir: path.join(baseLocalDir, 'out'),
       startedAt: STARTED_AT,
     };
-    const { gDrive, queries } = createGDrive();
+    const { gDrive } = createGDrive();
 
     await expect(releaseSongsLocally(input)).rejects.toThrow(message);
     await expect(
       releaseSongsToGDrive({ ...input, gDrive, force: false }),
     ).rejects.toThrow(message);
     expect(fs.readdirSync(baseLocalDir)).toEqual([]);
-    expect(queries).toEqual([]);
+    expect(gDrive.getClient).not.toHaveBeenCalled();
   });
 });

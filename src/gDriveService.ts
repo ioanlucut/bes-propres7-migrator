@@ -17,14 +17,9 @@ const DEFAULT_PP7_MIME_FILE = 'application/octet-stream';
 const JSON_MIME_TYPE = 'application/json';
 const GDRIVE_FIELD_ID = 'id';
 
-export type GDriveTarget = {
-  /** Called for every request, so the client can be created at the first one. */
-  getClient: () => drive_v3.Drive;
-  rootFolderId: string;
-};
-
 export const uploadAssetsToGDrive = async (
-  { getClient, rootFolderId }: GDriveTarget,
+  client: drive_v3.Drive,
+  rootFolderId: string,
   convertedFilesStats: ConvertedFileStats[],
   versionedDir: string,
   localManifestFilePath: string,
@@ -32,7 +27,7 @@ export const uploadAssetsToGDrive = async (
 ) => {
   // ---
   // New GDrive folder
-  const newGDriveFolder = await getClient().files.create({
+  const newGDriveFolder = await client.files.create({
     requestBody: {
       name: versionedDir,
       mimeType: FOLDER_MIME_TYPE,
@@ -46,7 +41,7 @@ export const uploadAssetsToGDrive = async (
 
   // ---
   // Upload manifest
-  await getClient().files.create({
+  await client.files.create({
     requestBody: {
       name: MANIFEST_FILE_NAME,
       mimeType: JSON_MIME_TYPE,
@@ -62,7 +57,7 @@ export const uploadAssetsToGDrive = async (
     // ---
     // Upload obsolete songs list
 
-    await getClient().files.create({
+    await client.files.create({
       requestBody: {
         name: SONGS_TO_BE_DELETED_FILE_NAME,
         mimeType: JSON_MIME_TYPE,
@@ -79,7 +74,7 @@ export const uploadAssetsToGDrive = async (
     await pMap(
       convertedFilesStats,
       async ({ songFileName, songFilePath }) =>
-        getClient().files.create({
+        client.files.create({
           requestBody: {
             name: songFileName,
             mimeType: DEFAULT_PP7_MIME_FILE,
@@ -97,11 +92,11 @@ export const uploadAssetsToGDrive = async (
   });
 };
 
-export const getExistingFoldersFromRoot = async ({
-  getClient,
-  rootFolderId,
-}: GDriveTarget) => {
-  const newGDriveFolder = await getClient().files.list({
+export const getExistingFoldersFromRoot = async (
+  client: drive_v3.Drive,
+  rootFolderId: string,
+) => {
+  const newGDriveFolder = await client.files.list({
     q: `'${rootFolderId}' in parents and mimeType = '${FOLDER_MIME_TYPE}'`,
     fields: 'nextPageToken, files(id, name)',
     spaces: 'drive',
@@ -117,15 +112,14 @@ export const getExistingFoldersFromRoot = async ({
 };
 
 export const getPreviousManifestFileBy = async (
-  { getClient }: GDriveTarget,
+  client: drive_v3.Drive,
   previousDeploymentDirFileId: string,
 ) => {
-  const previousGDriveManifestFileInDeploymentFolder =
-    await getClient().files.list({
-      q: `'${previousDeploymentDirFileId}' in parents and name = '${MANIFEST_FILE_NAME}'`,
-      fields: 'nextPageToken, files(id, name)',
-      spaces: 'drive',
-    });
+  const previousGDriveManifestFileInDeploymentFolder = await client.files.list({
+    q: `'${previousDeploymentDirFileId}' in parents and name = '${MANIFEST_FILE_NAME}'`,
+    fields: 'nextPageToken, files(id, name)',
+    spaces: 'drive',
+  });
 
   assert.ok(
     size(previousGDriveManifestFileInDeploymentFolder.data.files) === 1,
@@ -136,7 +130,7 @@ export const getPreviousManifestFileBy = async (
     previousGDriveManifestFileInDeploymentFolder.data.files,
   )?.id as string;
 
-  const { data } = await getClient().files.get({
+  const { data } = await client.files.get({
     fileId: manifestFileId,
     alt: 'media',
   });
