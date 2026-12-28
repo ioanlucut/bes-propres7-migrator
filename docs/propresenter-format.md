@@ -37,11 +37,11 @@ Presentation "Aceasta mi-e dorința, să Te-onorez"
 
 - **Sub-sections label their slides.** A `v1.2` section gets an action label such as `2/3`, shown on the slide thumbnail.
 
-Every UUID is generated per run, so two conversions of the same song are equivalent but not byte-identical.
+Every UUID except the macro's is generated per conversion, so two conversions of the same song are equivalent but not byte-identical.
 
 ## Slide text is RTF
 
-ProPresenter stores formatted text as RTF bytes in `Graphics_Text.rtf_data`. [`txtToRtfConverter.ts`](../src/txtToRtfConverter.ts) fills the macOS RTF template, [`rtfs/rtf_mac_version_template.rtf`](../rtfs/rtf_mac_version_template.rtf), with the section text:
+ProPresenter stores formatted text as RTF bytes in `Graphics_Text.rtf_data`. [`txtToRtfConverter.ts`](../src/txtToRtfConverter.ts) fills the macOS RTF template, [`rtfTemplate.ts`](../src/rtfTemplate.ts), with the section text:
 
 - Line breaks become RTF line breaks (`\` followed by a newline).
 - Romanian letters and typographic quotes become Unicode control words, such as `ș` → `\uc0\u537`.

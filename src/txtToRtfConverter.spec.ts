@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { convertToRtf } from './txtToRtfConverter';
@@ -10,7 +11,20 @@ const writeGeneratedRtf = (fileName: string, rtfContent: string) => {
   fs.writeFileSync(path.join(GENERATED_RTF_DIR, fileName), rtfContent);
 };
 
+// Of the template file that the verified production converter read.
+const PRODUCTION_TEMPLATE_SHA256 =
+  'df95be6bb12fcb4ca9323764062aa62a9d65e92c5ebb08c541aed02956413a75';
+
 describe('txtToRtfConverter', () => {
+  it('keeps the template bytes of the production converter', () => {
+    const template = convertToRtf('$REPLACE_ME$');
+
+    expect(Buffer.byteLength(template)).toBe(513);
+    expect(createHash('sha256').update(template).digest('hex')).toBe(
+      PRODUCTION_TEMPLATE_SHA256,
+    );
+  });
+
   it('should convert to expected `rtf` correctly', () => {
     const rtfContent = convertToRtf(`Row 1-1
 Row 1-2 !(),-./1234567890:;?ABCDEFGHIJKLMNOPRSTUVWXZY[\\]abcdefghijklmnopqrstuvwxyzÎâîăÂȘșĂȚț’‘”„

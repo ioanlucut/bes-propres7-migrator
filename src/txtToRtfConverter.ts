@@ -1,11 +1,4 @@
-import fs from 'fs';
-import path from 'path';
-
-const RTF_TEMPLATE = 'rtf_mac_version_template.rtf';
-const RTFS_DIR = 'rtfs';
-const RTF_CONTENT_TEMPLATE = '$REPLACE_ME$';
-
-let rtfTemplate: string;
+import { RTF_CONTENT_PLACEHOLDER, RTF_TEMPLATE } from './rtfTemplate';
 
 const encodeVerseContentToUnicodeRTFFormat = (verseContent: string) =>
   verseContent
@@ -41,14 +34,9 @@ const encodeVerseContentToUnicodeRTFFormat = (verseContent: string) =>
     .replaceAll('‘', '\\uc0\\u8216');
 
 export const convertToRtf = (multiLineVerseContent: string) => {
-  if (!rtfTemplate) {
-    rtfTemplate = fs
-      .readFileSync(path.join(__dirname, '..', RTFS_DIR, RTF_TEMPLATE))
-      .toString();
-  }
   const normalizedContent = encodeVerseContentToUnicodeRTFFormat(
     multiLineVerseContent,
   ).replace(/\n/g, '\\\n');
 
-  return rtfTemplate.replaceAll(RTF_CONTENT_TEMPLATE, normalizedContent);
+  return RTF_TEMPLATE.replaceAll(RTF_CONTENT_PLACEHOLDER, normalizedContent);
 };

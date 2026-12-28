@@ -1,0 +1,211 @@
+import { checkPresentationUuids } from '../corpus-oracle/comparePresentations';
+import {
+  createSongFileContent,
+  deploymentConfigFixture,
+} from '../mocks/deployment';
+import { Presentation } from '../proto/presentation';
+import { compileSong } from './compileSong';
+import { convertSongToProPresenter7 } from './proPresenter7SongConverter';
+import { parseSong } from './songsParser';
+import type { Song } from './types';
+
+const ANY_SONG = parseSong(createSongFileContent('ANY_ID', 'ANY_HASH'));
+const SONG_WITH_REPEATED_CHORUS: Song = {
+  ...ANY_SONG,
+  sequence: ['[c]', '[v1]', '[c]'],
+};
+const IO_MODULES = ['fs', 'fs/promises', 'http', 'https', 'net'].flatMap(
+  (name) => [name, `node:${name}`],
+);
+
+const createSequentialUuids = () => {
+  let count = 0;
+
+  return { createUuid: () => `UUID_${++count}` };
+};
+
+const getSlideUuids = (presentation: Presentation) =>
+  presentation.cues.map(({ actions }) =>
+    actions.map(({ uuid, slide }) => ({
+      action: uuid?.string,
+      slide: slide?.presentation?.baseSlide?.uuid?.string,
+      elements: slide?.presentation?.baseSlide?.elements.map(
+        ({ element }) => element?.uuid?.string,
+      ),
+    })),
+  );
+
+const getRtf = (presentation: Presentation, cueIndex: number) =>
+  Buffer.from(
+    presentation.cues[cueIndex].actions[0].slide?.presentation?.baseSlide
+      ?.elements[0].element?.text?.rtfData as Uint8Array,
+  ).toString();
+
+describe('compileSong', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('returns the encoded bytes of the converted presentation', () => {
+    const bytes = compileSong(
+      ANY_SONG,
+      deploymentConfigFixture,
+      createSequentialUuids(),
+    );
+
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(bytes).toEqual(
+      Presentation.encode(
+        convertSongToProPresenter7(
+          ANY_SONG,
+          deploymentConfigFixture,
+          createSequentialUuids(),
+        ),
+      ).finish(),
+    );
+  });
+
+  it('builds a deterministic graph from the injected UUIDs', () => {
+    const presentation = Presentation.decode(
+      compileSong(
+        SONG_WITH_REPEATED_CHORUS,
+        deploymentConfigFixture,
+        createSequentialUuids(),
+      ),
+    );
+    const [arrangement] = presentation.arrangements;
+
+    expect(presentation.uuid?.string).toBe('UUID_1');
+    expect(presentation.cues.map(({ uuid }) => uuid?.string)).toEqual([
+      'UUID_13',
+      'UUID_2',
+      'UUID_7',
+    ]);
+    expect(getSlideUuids(presentation)).toEqual([
+      [
+        { action: 'UUID_16', slide: 'UUID_15', elements: ['UUID_14'] },
+        { action: 'UUID_18', slide: 'UUID_15', elements: ['UUID_14'] },
+      ],
+      [{ action: 'UUID_5', slide: 'UUID_4', elements: ['UUID_3'] }],
+      [{ action: 'UUID_10', slide: 'UUID_9', elements: ['UUID_8'] }],
+    ]);
+    expect(
+      presentation.cueGroups.map(({ group, cueIdentifiers }) => ({
+        name: group?.name,
+        uuid: group?.uuid?.string,
+        cues: cueIdentifiers.map(({ string }) => string),
+      })),
+    ).toEqual([
+      { name: 'Blank', uuid: 'UUID_17', cues: ['UUID_13'] },
+      { name: 'Verse 1', uuid: 'UUID_6', cues: ['UUID_2'] },
+      { name: 'Chorus', uuid: 'UUID_11', cues: ['UUID_7'] },
+    ]);
+    expect(arrangement.uuid?.string).toBe('UUID_12');
+    expect(presentation.selectedArrangement?.string).toBe('UUID_12');
+    expect(arrangement.groupIdentifiers.map(({ string }) => string)).toEqual([
+      'UUID_17',
+      'UUID_11',
+      'UUID_6',
+      'UUID_11',
+    ]);
+    expect(presentation.cues[0].actions[1].macro?.identification).toMatchObject(
+      {
+        parameterName: 'ANY_REF_MACRO_NAME',
+        parameterUuid: { string: 'ANY_REF_MACRO_ID' },
+      },
+    );
+  });
+
+  it('writes the exact RTF bytes of each slide', () => {
+    const [verse, chorus] = ANY_SONG.verses;
+    const presentation = Presentation.decode(
+      compileSong(
+        {
+          ...ANY_SONG,
+          verses: [{ ...verse, content: ' Și mă ț\n\n„Da”  \n' }, chorus],
+        },
+        deploymentConfigFixture,
+      ),
+    );
+    const rtfOfEmptySlide = getRtf(presentation, 0);
+
+    expect(rtfOfEmptySlide).toMatch(/\\f0\\b\\fs120 \\cf2 \\cb3 \}\n$/);
+    expect(getRtf(presentation, 1)).toBe(
+      rtfOfEmptySlide.replace(
+        /\}\n$/,
+        () =>
+          ' \\uc0\\u536i m\\uc0\\u259  \\uc0\\u539\\\n\\\n' +
+          '\\uc0\\u8222Da\\uc0\\u8221   \\\n}\n',
+      ),
+    );
+  });
+
+  it('generates fresh UUIDs by default for repeated, edited and other songs', () => {
+    const [verse, chorus] = ANY_SONG.verses;
+    const editedSong: Song = {
+      ...ANY_SONG,
+      verses: [verse, { ...chorus, content: 'Edited chorus' }],
+    };
+    const otherSong = parseSong(
+      createSongFileContent('OTHER_ID', 'OTHER_HASH'),
+    );
+    const usedUuids = new Set<string>();
+    const mismatches = new Map<string, number>();
+    const newUuidCounts = [ANY_SONG, ANY_SONG, editedSong, otherSong].map(
+      (song) => {
+        const countBefore = usedUuids.size;
+
+        checkPresentationUuids(
+          Presentation.decode(compileSong(song, deploymentConfigFixture)),
+          deploymentConfigFixture.refMacroId,
+          usedUuids,
+          mismatches,
+        );
+        return usedUuids.size - countBefore;
+      },
+    );
+
+    expect([...mismatches]).toEqual([]);
+    expect(newUuidCounts).toEqual([18, 18, 18, 18]);
+  });
+
+  it('does not depend on the clock', () => {
+    const [before, after] = ['2001-01-01', '2042-12-31'].map((date) => {
+      jest.useFakeTimers({ now: new Date(date) });
+
+      return compileSong(
+        ANY_SONG,
+        deploymentConfigFixture,
+        createSequentialUuids(),
+      );
+    });
+
+    expect(after).toEqual(before);
+  });
+
+  it('loads and runs without file system or network modules', () => {
+    jest.resetModules();
+    IO_MODULES.forEach((name) =>
+      jest.doMock(name, () => {
+        throw new Error(`The compiler must not load "${name}".`);
+      }),
+    );
+
+    try {
+      const isolated =
+        jest.requireActual<typeof import('./compileSong')>('./compileSong');
+
+      expect(
+        isolated.compileSong(
+          ANY_SONG,
+          deploymentConfigFixture,
+          createSequentialUuids(),
+        ),
+      ).toEqual(
+        compileSong(ANY_SONG, deploymentConfigFixture, createSequentialUuids()),
+      );
+    } finally {
+      IO_MODULES.forEach((name) => jest.dontMock(name));
+    }
+  });
+});
