@@ -16,7 +16,11 @@ export type NegativeControl = {
   tamper: (files: BuildFiles, codec: PresentationCodec) => void;
 };
 
-type Manifest = { inventory: { contentHash: string }[]; updatedOn: string };
+type Manifest = {
+  inventory: { contentHash: string }[];
+  updatedOn: string;
+  [property: string]: unknown;
+};
 
 const FIXED_UUID = '11111111-1111-4111-8111-111111111111';
 const UNKNOWN_FIELD = Buffer.from([0xf8, 0x3f, 0x01]); // Field 1023, varint 1
@@ -113,6 +117,15 @@ export const NEGATIVE_CONTROLS: NegativeControl[] = [
     }),
   },
   {
+    name: 'generated ID equals the macro UUID',
+    expected: ['uuid: reuses the macro UUID'],
+    tamper: inSong((presentation) => {
+      presentation.uuid = present(
+        presentation.cues[0].actions[1].macro?.identification?.parameterUuid,
+      );
+    }),
+  },
+  {
     name: 'song reuses the UUIDs of another conversion',
     expected: [
       'arrangements[].uuid: UUID is not fresh',
@@ -193,6 +206,13 @@ export const NEGATIVE_CONTROLS: NegativeControl[] = [
       'manifest.inventory[].id: value differs',
     ],
     tamper: inManifest(({ inventory }) => inventory.reverse()),
+  },
+  {
+    name: 'manifest has an unexpected property',
+    expected: ['manifest.<unknown>: is unexpected'],
+    tamper: inManifest((manifest) => {
+      manifest.unexpectedProperty = true;
+    }),
   },
   {
     name: 'manifest timestamp differs from its folder',

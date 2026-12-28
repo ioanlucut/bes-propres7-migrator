@@ -4,14 +4,13 @@ import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
 import { parseArgs } from 'util';
-import { canHostNegativeControls, NEGATIVE_CONTROLS } from './negativeControls';
+import { verifyAllBuilds } from './verifyAllBuilds';
 import {
   getOnlyDeploymentDir,
   InventoryRow,
   OracleError,
   PresentationCodec,
   toProFileName,
-  verifyBuild,
 } from './verifyBuild';
 
 // The converter of the last verified production deploy.
@@ -21,8 +20,6 @@ const SONG_COUNT = 1941;
 const MACRO_UUID = '3ffd01b7-104f-499f-aac9-a13135006d0e';
 const NODE_MAJOR = '24';
 const REPO_ROOT = path.join(__dirname, '..');
-const RTF_MISMATCH =
-  'cues[].actions[].slide.presentation.baseSlide.elements[].element.text.rtfData: bytes differ';
 
 // An allowlist, so no Drive setting or credential of the caller reaches a build.
 const BUILD_ENV = {
@@ -221,90 +218,29 @@ const runOracle = (workDir: string, lyricsRepo: string, candidate: string) => {
     return getOnlyDeploymentDir(outputRoot);
   };
 
-  const referenceDir = build('baseline-1', baselineRoot);
-  const baselineRepeatDir = build('baseline-2', baselineRoot);
-  const candidateDir = build('candidate-1', candidateRoot);
-  const candidateRepeatDir = build('candidate-2', candidateRoot);
-  const candidateEditDir = build(
-    'candidate-edit',
-    candidateRoot,
-    editedCorpusDir,
-  );
+  const dirs = {
+    baseline: build('baseline-1', baselineRoot),
+    baselineRepeat: build('baseline-2', baselineRoot),
+    candidate: build('candidate-1', candidateRoot),
+    candidateRepeat: build('candidate-2', candidateRoot),
+    baselineEdit: build('baseline-edit', baselineRoot, editedCorpusDir),
+    candidateEdit: build('candidate-edit', candidateRoot, editedCorpusDir),
+  };
 
   if (getBuildEnvironment().year !== environment.year) {
     throw new OracleError('The year changed between the builds. Run again.');
   }
 
-  const usedUuids = new Set<string>();
-  const verify = (
-    deploymentDir: string,
-    options: Partial<Parameters<typeof verifyBuild>[0]> = {},
-  ) =>
-    verifyBuild({
-      deploymentDir,
-      referenceDir,
-      inventory,
-      macroUuid: MACRO_UUID,
-      codec,
-      usedUuids,
-      ...options,
-    });
-
-  const reference = verify(referenceDir, { referenceDir: undefined });
-  const referenceUuids = new Set(usedUuids);
-  const builds = {
-    reference,
-    'baseline vs baseline': verify(baselineRepeatDir),
-    'baseline vs candidate': verify(candidateDir),
-    'baseline vs repeated candidate': verify(candidateRepeatDir),
-  };
-  const edit = verify(candidateEditDir, { inventory: editedInventory });
-
-  const hostFileName = inventory
-    .map(({ fileName }) => toProFileName(fileName))
-    .find((fileName) =>
-      canHostNegativeControls(
-        codec.decode(fs.readFileSync(path.join(referenceDir, fileName))),
-      ),
-    );
-
-  if (!hostFileName) {
-    throw new OracleError('No song can host the negative controls.');
-  }
-
-  const controls = NEGATIVE_CONTROLS.map(({ name, expected, tamper }) => {
-    const parentDir = fs.mkdtempSync(path.join(workDir, 'control-'));
-    const deploymentDir = path.join(parentDir, path.basename(candidateDir));
-    fs.cpSync(candidateDir, deploymentDir, { recursive: true });
-    tamper(
-      {
-        deploymentDir,
-        songFilePath: path.join(deploymentDir, hostFileName),
-        otherBuildSongFilePath: path.join(referenceDir, hostFileName),
-      },
-      codec,
-    );
-    const { mismatches } = verify(deploymentDir, {
-      usedUuids: new Set(referenceUuids),
-    });
-    fs.rmSync(parentDir, { recursive: true });
-
-    return {
-      name,
-      rejectedAsExpected:
-        Object.keys(mismatches).join('\n') === expected.join('\n'),
-      mismatches,
-    };
+  const { passed, ...results } = verifyAllBuilds({
+    dirs,
+    inventory,
+    editedInventory,
+    editedFileName: inventory[0].fileName,
+    scratchDir: workDir,
+    macroUuid: MACRO_UUID,
+    year: environment.year,
+    codec,
   });
-
-  const passed =
-    Object.values(builds).every(
-      ({ songs, mismatches }) =>
-        songs === SONG_COUNT && Object.keys(mismatches).length === 0,
-    ) &&
-    edit.songs === SONG_COUNT &&
-    JSON.stringify(edit.mismatches) === JSON.stringify({ [RTF_MISMATCH]: 1 }) &&
-    controls.every(({ rejectedAsExpected }) => rejectedAsExpected);
 
   return {
     passed,
@@ -315,10 +251,7 @@ const runOracle = (workDir: string, lyricsRepo: string, candidate: string) => {
     },
     environment,
     songs: inventory.length,
-    builds,
-    'candidate after editing one song': edit,
-    distinctUuids: usedUuids.size,
-    controls,
+    ...results,
   };
 };
 

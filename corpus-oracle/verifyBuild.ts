@@ -38,6 +38,16 @@ export const getOnlyDeploymentDir = (outputRoot: string) => {
   return path.join(outputRoot, entries[0]);
 };
 
+/** Errors of a damaged file are dropped, because they can quote its content. */
+const readOrReport = <T>(read: () => T, report: () => void) => {
+  try {
+    return read();
+  } catch {
+    report();
+    return undefined;
+  }
+};
+
 const checkBuildInventory = (
   deploymentDir: string,
   inventory: InventoryRow[],
@@ -61,13 +71,46 @@ const checkBuildInventory = (
   });
 
   if (fileNames.has(MANIFEST)) {
-    compareValues(
-      { inventory, updatedOn: path.basename(deploymentDir) },
-      JSON.parse(fs.readFileSync(path.join(deploymentDir, MANIFEST), 'utf8')),
-      mismatches,
-      undefined,
-      'manifest',
+    const manifest = readOrReport(
+      () =>
+        JSON.parse(fs.readFileSync(path.join(deploymentDir, MANIFEST), 'utf8')),
+      () => addMismatch(mismatches, 'manifest', 'cannot be read'),
     );
+
+    if (manifest !== undefined) {
+      compareValues(
+        { inventory, updatedOn: path.basename(deploymentDir) },
+        manifest,
+        mismatches,
+        undefined,
+        'manifest',
+      );
+    }
+  }
+};
+
+const checkFolderName = (
+  deploymentDir: string,
+  year: number,
+  mismatches: Mismatches,
+) => {
+  const [, date, time] =
+    /^(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}:\d{2})$/.exec(
+      path.basename(deploymentDir),
+    ) ?? [];
+  const isoDate = `${date}T${time}.000Z`;
+  const parsedDate = new Date(isoDate);
+
+  // Comparing with the parsed date rejects days such as February 30.
+  if (
+    Number.isNaN(parsedDate.getTime()) ||
+    parsedDate.toISOString() !== isoDate
+  ) {
+    addMismatch(mismatches, 'folder', 'is not a deployment timestamp');
+    return;
+  }
+  if (parsedDate.getUTCFullYear() !== year) {
+    addMismatch(mismatches, 'folder', 'is not from the build year');
   }
 };
 
@@ -91,26 +134,32 @@ const decodePresentation = (
  * Verifies a full build against an independent inventory and, when given, song
  * by song against a reference build. `usedUuids` collects the generated UUIDs,
  * so sharing it between calls proves that no build repeats those of another.
+ * Differences of `editedFileName` from the reference are reported separately.
  */
 export const verifyBuild = ({
   deploymentDir,
   referenceDir,
   inventory,
   macroUuid,
+  year,
   codec,
   usedUuids,
+  editedFileName,
 }: {
   deploymentDir: string;
   referenceDir?: string;
   inventory: InventoryRow[];
   macroUuid: string;
+  year: number;
   codec: PresentationCodec;
   usedUuids: Set<string>;
+  editedFileName?: string;
 }) => {
   const mismatches: Mismatches = new Map();
   const uuidCountBefore = usedUuids.size;
   let songs = 0;
 
+  checkFolderName(deploymentDir, year, mismatches);
   checkBuildInventory(deploymentDir, inventory, mismatches);
 
   inventory.forEach(({ fileName }) => {
@@ -121,15 +170,34 @@ export const verifyBuild = ({
       return;
     }
 
-    const presentation = decodePresentation(filePath, codec, mismatches);
+    const presentation = readOrReport(
+      () => decodePresentation(filePath, codec, mismatches),
+      () => addMismatch(mismatches, 'presentation', 'cannot be decoded'),
+    );
+
+    if (!presentation) {
+      return;
+    }
     checkPresentationUuids(presentation, macroUuid, usedUuids, mismatches);
 
     if (referenceDir) {
-      comparePresentations(
-        codec.decode(fs.readFileSync(path.join(referenceDir, proFileName))),
-        presentation,
-        mismatches,
+      const reference = readOrReport(
+        () =>
+          codec.decode(fs.readFileSync(path.join(referenceDir, proFileName))),
+        () => addMismatch(mismatches, 'reference', 'cannot be decoded'),
       );
+      const differences: Mismatches = new Map();
+
+      if (reference) {
+        comparePresentations(reference, presentation, differences);
+      }
+      differences.forEach((count, difference) => {
+        const key =
+          fileName === editedFileName
+            ? `edited song: ${difference}`
+            : difference;
+        mismatches.set(key, (mismatches.get(key) ?? 0) + count);
+      });
     }
     songs += 1;
   });

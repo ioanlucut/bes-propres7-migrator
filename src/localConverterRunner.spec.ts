@@ -5,7 +5,7 @@ import {
   createSongFileContent,
   deploymentConfigFixture,
 } from '../mocks/deployment';
-import { MANIFEST_FILE_NAME } from './constants';
+import { DS_STORE_FILE, MANIFEST_FILE_NAME } from './constants';
 import { convertSongsToPP7FormatLocally } from './localConverterRunner';
 
 const FIRST_DEPLOYMENT_DATE = new Date(2024, 3, 9, 17, 18, 5);
@@ -196,25 +196,74 @@ describe('localConverterRunner', () => {
         ),
       );
 
+    const toRow = (id: string, contentHash = '1', name = `Song ${id}`) => ({
+      id,
+      fileName: `${name}.txt`,
+      contentHash,
+    });
+
     it.each([
-      ['nothing changed', () => undefined, 'AB'],
-      ['a song changed', () => writeSong('Song B.txt', 'B', '2'), 'AB'],
-      ['a song was added', () => writeSong('Song C.txt', 'C', '1'), 'ABC'],
-      [
-        'a song was removed',
-        () => fs.rmSync(path.join(sourceDir, 'Song B.txt')),
-        'A',
-      ],
-    ])('lists the full library when %s', async (_case, change, ids) => {
+      {
+        change: 'nothing changed',
+        apply: () => undefined,
+        inventory: [toRow('A'), toRow('B')],
+      },
+      {
+        change: 'a song changed',
+        apply: () => writeSong('Song B.txt', 'B', '2'),
+        inventory: [toRow('A'), toRow('B', '2')],
+      },
+      {
+        change: 'a song was added',
+        apply: () => writeSong('Song C.txt', 'C', '1'),
+        inventory: [toRow('A'), toRow('B'), toRow('C')],
+      },
+      {
+        change: 'a song was renamed',
+        apply: () =>
+          fs.renameSync(
+            path.join(sourceDir, 'Song B.txt'),
+            path.join(sourceDir, 'Renamed B.txt'),
+          ),
+        inventory: [toRow('B', '1', 'Renamed B'), toRow('A')],
+      },
+      {
+        change: 'a song was removed',
+        apply: () => fs.rmSync(path.join(sourceDir, 'Song B.txt')),
+        inventory: [toRow('A')],
+      },
+    ])('lists the full library when $change', async ({ apply, inventory }) => {
       await deployAt(FIRST_DEPLOYMENT_DATE);
-      change();
+      apply();
 
       await deployAt(SECOND_DEPLOYMENT_DATE);
 
-      const { inventory, updatedOn } = readManifest(SECOND_DEPLOYMENT_DIR);
-      expect(updatedOn).toBe(SECOND_DEPLOYMENT_DIR);
-      expect(inventory.map(({ id }: { id: string }) => id)).toEqual([...ids]);
+      expect(readManifest(SECOND_DEPLOYMENT_DIR)).toEqual({
+        updatedOn: SECOND_DEPLOYMENT_DIR,
+        inventory,
+      });
     });
+  });
+
+  it('ignores `.DS_Store` among the songs and the previous deployments', async () => {
+    fs.mkdirSync(path.join(sourceDir, 'nested'));
+    [sourceDir, path.join(sourceDir, 'nested'), baseLocalDir].forEach((dir) =>
+      fs.writeFileSync(path.join(dir, DS_STORE_FILE), 'ANY_FINDER_DATA'),
+    );
+
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+    writeSong('Song B.txt', 'B', '2');
+    await deployAt(SECOND_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(FIRST_DEPLOYMENT_DIR)).toEqual([
+      'Song A.pro',
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
   });
 
   it('converts a renamed song and reports its old name', async () => {

@@ -43,7 +43,8 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * Strict comparison of decoded values, bytes included. `visit` may claim a path
- * by returning `true`, which leaves its comparison to the caller.
+ * by returning `true`, which leaves its comparison to the caller. Paths only
+ * name properties of `expected`, since those of `actual` may be private values.
  */
 export const compareValues = (
   expected: unknown,
@@ -79,17 +80,22 @@ export const compareValues = (
     isObject(actual) &&
     Object.getPrototypeOf(expected) === Object.getPrototypeOf(actual)
   ) {
-    new Set([...Object.keys(expected), ...Object.keys(actual)]).forEach(
-      (key) => {
-        const childPath = path ? `${path}.${key}` : key;
+    const toChildPath = (key: string) => (path ? `${path}.${key}` : key);
 
-        if (!(key in expected) || !(key in actual)) {
-          addMismatch(mismatches, childPath, 'presence differs');
-          return;
-        }
-        compareValues(expected[key], actual[key], mismatches, visit, childPath);
-      },
-    );
+    Object.keys(expected).forEach((key) => {
+      const childPath = toChildPath(key);
+
+      if (!Object.hasOwn(actual, key)) {
+        addMismatch(mismatches, childPath, 'is missing');
+        return;
+      }
+      compareValues(expected[key], actual[key], mismatches, visit, childPath);
+    });
+    Object.keys(actual)
+      .filter((key) => !Object.hasOwn(expected, key))
+      .forEach(() =>
+        addMismatch(mismatches, toChildPath('<unknown>'), 'is unexpected'),
+      );
     return;
   }
 
@@ -157,7 +163,7 @@ export const comparePresentations = (
 /**
  * Checks one presentation on its own: references resolve to the right kind of
  * object, the macro is the configured one, and every generated UUID is a random
- * v4 UUID that is not in `usedUuids` yet. Only the actions of one cue may share
+ * v4 UUID that is neither the macro nor in `usedUuids` yet. Only the actions of one cue may share
  * a slide, which is how the intro cue reuses its slide and element.
  */
 export const checkPresentationUuids = (
@@ -219,6 +225,9 @@ export const checkPresentationUuids = (
   ownUuids.forEach(({ path, uuid }) => {
     if (!RANDOM_UUID_REGEX.test(uuid)) {
       addMismatch(mismatches, path, 'is not a random UUID');
+    }
+    if (uuid === macroUuid) {
+      addMismatch(mismatches, path, 'reuses the macro UUID');
     }
     if (usedUuids.has(uuid)) {
       addMismatch(mismatches, path, 'UUID is not fresh');

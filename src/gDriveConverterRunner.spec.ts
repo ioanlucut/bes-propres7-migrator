@@ -5,17 +5,30 @@ import {
   createSongFileContent,
   deploymentConfigFixture,
 } from '../mocks/deployment';
-import { MANIFEST_FILE_NAME, SONGS_TO_BE_DELETED_FILE_NAME } from './constants';
+import {
+  DS_STORE_FILE,
+  MANIFEST_FILE_NAME,
+  SONGS_TO_BE_DELETED_FILE_NAME,
+} from './constants';
 import { convertSongsToPP7FormatRemotely } from './gDriveConverterRunner';
 
 const mockFiles = { create: jest.fn(), get: jest.fn(), list: jest.fn() };
+const mockAuthClient = { setCredentials: jest.fn() };
+const mockCreateAuthClient = jest.fn();
+const mockCreateDrive = jest.fn();
 
-// The whole Drive client is replaced, so no request or login can happen.
+// The whole Drive client is replaced, so no request or login can happen. These
+// tests pin the requests, not how Drive answers them: real OAuth, result pages
+// beyond the first and retries are not covered, nor is the client that
+// `gDriveService` keeps between runs. A release is not atomic, and the partial
+// folder a failed one leaves in Drive is current behavior, not a guarantee.
 jest.mock('@googleapis/drive', () => ({
   auth: {
-    OAuth2: jest.fn().mockImplementation(() => ({ setCredentials: jest.fn() })),
+    OAuth2: function (...args: unknown[]) {
+      return mockCreateAuthClient(...args);
+    },
   },
-  drive: () => ({ files: mockFiles }),
+  drive: (...args: unknown[]) => mockCreateDrive(...args),
 }));
 
 type CreateRequest = {
@@ -38,6 +51,8 @@ type Manifest = {
 
 const ROOT_ID = 'ANY_ROOT_ID';
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
+const JSON_MIME_TYPE = 'application/json';
+const PRO_MIME_TYPE = 'application/octet-stream';
 const DEPLOYMENT_DATE = new Date(2024, 3, 9, 17, 18, 5);
 const DEPLOYMENT_DIR = '2024-04-09-17:18:05';
 const PREVIOUS_DIR = '2024-04-09-17:00:00';
@@ -117,7 +132,7 @@ describe('gDriveConverterRunner', () => {
     addEntry({
       name: MANIFEST_FILE_NAME,
       parent,
-      mimeType: 'application/json',
+      mimeType: JSON_MIME_TYPE,
       content: Buffer.from(JSON.stringify({ updatedOn: 'ANY', inventory })),
     });
 
@@ -169,6 +184,8 @@ describe('gDriveConverterRunner', () => {
     entries = [];
     startedUploads = [];
     beforeUploadCompletes = () => undefined;
+    mockCreateAuthClient.mockReturnValue(mockAuthClient);
+    mockCreateDrive.mockReturnValue({ files: mockFiles });
     mockFiles.create.mockImplementation(
       async ({ requestBody, media }: CreateRequest) => {
         const { name, mimeType, parents } = requestBody;
@@ -193,11 +210,16 @@ describe('gDriveConverterRunner', () => {
       };
     });
     mockFiles.get.mockImplementation(
-      async ({ fileId }: { fileId: string }) => ({
-        data: JSON.parse(
-          String(entries.find(({ id }) => id === fileId)?.content),
-        ),
-      }),
+      async ({ fileId, alt }: { fileId: string; alt?: string }) => {
+        const entry = entries.find(({ id }) => id === fileId);
+        // Like Drive, answer with the metadata unless the content is requested.
+        return {
+          data:
+            alt === 'media'
+              ? JSON.parse(String(entry?.content))
+              : { id: entry?.id, name: entry?.name },
+        };
+      },
     );
 
     // Streams and file-system callbacks rely on the real versions of these.
@@ -367,6 +389,108 @@ describe('gDriveConverterRunner', () => {
         'Song ONLY_IN_CLOSEST.txt',
       ]);
     });
+  });
+
+  describe('Drive requests', () => {
+    it('creates the folder and uploads each file with its type', async () => {
+      addDeployment(PREVIOUS_DIR, [toRow('A')]);
+
+      await deploy();
+
+      const folderId = entries.find(({ name }) => name === DEPLOYMENT_DIR)?.id;
+      const toUploadRequest = (name: string, mimeType: string) => ({
+        requestBody: { name, mimeType, parents: [folderId] },
+        media: { mimeType, body: expect.any(fs.ReadStream) },
+      });
+      expect(mockFiles.create.mock.calls).toEqual([
+        [
+          {
+            requestBody: {
+              name: DEPLOYMENT_DIR,
+              mimeType: FOLDER_MIME_TYPE,
+              parents: [ROOT_ID],
+            },
+            media: { mimeType: FOLDER_MIME_TYPE },
+            fields: 'id',
+          },
+        ],
+        [toUploadRequest(MANIFEST_FILE_NAME, JSON_MIME_TYPE)],
+        [toUploadRequest(SONGS_TO_BE_DELETED_FILE_NAME, JSON_MIME_TYPE)],
+        [toUploadRequest('Song B.pro', PRO_MIME_TYPE)],
+      ]);
+    });
+
+    it('looks up the previous manifest and downloads its content', async () => {
+      const folderId = addFolder(PREVIOUS_DIR);
+      const manifestId = addManifest(folderId, SONGS_A_AND_B);
+
+      await deploy();
+
+      const listOptions = {
+        fields: 'nextPageToken, files(id, name)',
+        spaces: 'drive',
+      };
+      expect(mockFiles.list.mock.calls).toEqual([
+        [
+          {
+            q: `'${ROOT_ID}' in parents and mimeType = '${FOLDER_MIME_TYPE}'`,
+            ...listOptions,
+          },
+        ],
+        [
+          {
+            q: `'${folderId}' in parents and name = '${MANIFEST_FILE_NAME}'`,
+            ...listOptions,
+          },
+        ],
+      ]);
+      expect(mockFiles.get.mock.calls).toEqual([
+        [{ fileId: manifestId, alt: 'media' }],
+      ]);
+    });
+
+    it('connects to Drive v3 with the configured OAuth client', async () => {
+      let deployWithNewClient = convertSongsToPP7FormatRemotely;
+      // A fresh module, because the service keeps its client between runs.
+      jest.isolateModules(() => {
+        deployWithNewClient = jest.requireActual<
+          typeof import('./gDriveConverterRunner')
+        >('./gDriveConverterRunner').convertSongsToPP7FormatRemotely;
+      });
+
+      await deployWithNewClient({
+        sourceDir,
+        baseLocalDir,
+        config: deploymentConfigFixture,
+      });
+
+      expect(mockCreateAuthClient).toHaveBeenCalledWith(
+        REMOTE_ENV.GDRIVE_BES_CLIENT_ID,
+        REMOTE_ENV.GDRIVE_BES_CLIENT_SECRET,
+      );
+      expect(mockAuthClient.setCredentials).toHaveBeenCalledWith({
+        refresh_token: REMOTE_ENV.GDRIVE_BES_CLIENT_REFRESH_TOKEN,
+      });
+      expect(mockCreateDrive).toHaveBeenCalledWith({
+        version: 'v3',
+        auth: mockAuthClient,
+      });
+    });
+  });
+
+  it('ignores `.DS_Store` among the songs', async () => {
+    fs.mkdirSync(path.join(sourceDir, 'nested'));
+    [sourceDir, path.join(sourceDir, 'nested')].forEach((dir) =>
+      fs.writeFileSync(path.join(dir, DS_STORE_FILE), 'ANY_FINDER_DATA'),
+    );
+
+    await deploy();
+
+    expect([...getUploads().keys()].sort()).toEqual([
+      'Song A.pro',
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
   });
 
   it('names the folder after the start of the run', async () => {
