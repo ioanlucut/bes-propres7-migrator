@@ -1,4 +1,4 @@
-import { getMatchingSubGroupLabel } from './proPresenterMatchingSubGroupLabelDeriver';
+import { getMatchingSubGroupLabel } from './proPresenterMatchingSubGroupLabelDeriver.js';
 
 describe('proPresenterMatchingSubGroupLabelDeriver', () => {
   it('should identify the sub labels correctly for `verse`', () => {

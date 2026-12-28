@@ -1,4 +1,4 @@
-import type { Presentation } from '../proto/presentation';
+import type { Presentation } from '../proto/presentation.js';
 
 /** Mismatch counts by field path. Never holds song content, names or IDs. */
 export type Mismatches = Map<string, number>;

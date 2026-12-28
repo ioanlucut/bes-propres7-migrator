@@ -1,8 +1,12 @@
 {
-  "extends": "@tsconfig/node-lts/tsconfig.json",
-  "exclude": ["node_modules"],
-  "ts-node": {
-    "transpileOnly": true,
-    "files": true
-  }
+  "extends": "@tsconfig/node24/tsconfig.json",
+  "compilerOptions": {
+    "isolatedModules": true,
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "resolveJsonModule": true,
+    "types": ["node", "jest"]
+  },
+  "include": ["**/*", "package.json", "proto/package.json"],
+  "exclude": ["node_modules"]
 }

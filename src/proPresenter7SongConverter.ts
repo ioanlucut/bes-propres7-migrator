@@ -6,14 +6,14 @@ import {
   CollectionElementType,
   Color,
   UUID,
-} from '../proto/basicTypes';
+} from '../proto/basicTypes.js';
 import {
   Presentation,
   Presentation_Arrangement,
   Presentation_CCLI,
   Presentation_CueGroup,
-} from '../proto/presentation';
-import { Cue } from '../proto/cue';
+} from '../proto/presentation.js';
+import { Cue } from '../proto/cue.js';
 import {
   Action,
   Action_ActionType,
@@ -21,9 +21,9 @@ import {
   Action_Label,
   Action_MacroType,
   Action_SlideType,
-} from '../proto/action';
-import { PresentationSlide } from '../proto/presentationSlide';
-import { Slide, Slide_Element } from '../proto/slide';
+} from '../proto/action.js';
+import { PresentationSlide } from '../proto/presentationSlide.js';
+import { Slide, Slide_Element } from '../proto/slide.js';
 import {
   Graphics_Element,
   Graphics_Element_FlipMode,
@@ -44,11 +44,11 @@ import {
   Graphics_Text_ScaleBehavior,
   Graphics_Text_Transform,
   Graphics_Text_VerticalAlignment,
-} from '../proto/graphicsData';
-import { Group } from '../proto/groups';
-import { Section, Song } from './types';
-import { convertToRtf } from './txtToRtfConverter';
-import { Font } from '../proto/font';
+} from '../proto/graphicsData.js';
+import { Group } from '../proto/groups.js';
+import { Section, Song } from './types.js';
+import { convertToRtf } from './txtToRtfConverter.js';
+import { Font } from '../proto/font.js';
 
 export type Config = {
   arrangementName: string;

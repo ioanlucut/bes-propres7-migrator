@@ -1,10 +1,10 @@
-import { convertSongToProPresenter7 } from './proPresenter7SongConverter';
-import { SequenceChar, Song, SongSection } from './types';
-import { getMatchingGroup } from './proPresenterMatchingGroupDeriver';
-import { Presentation_CCLI } from '../proto/presentation';
-import { parseSong } from './songsParser';
-import { SONG_WITH_SUBSECTIONS_MOCK_FILE_CONTENT } from '../mocks';
-import { Font } from '../proto/font';
+import { convertSongToProPresenter7 } from './proPresenter7SongConverter.js';
+import { SequenceChar, Song, SongSection } from './types.js';
+import { getMatchingGroup } from './proPresenterMatchingGroupDeriver.js';
+import { Presentation_CCLI } from '../proto/presentation.js';
+import { parseSong } from './songsParser.js';
+import { SONG_WITH_SUBSECTIONS_MOCK_FILE_CONTENT } from '../mocks/index.js';
+import { Font } from '../proto/font.js';
 
 let uuidIndex = 1;
 const SEQUENTIAL_UUIDS = { createUuid: () => `RANDOM_UUID_${uuidIndex++}` };

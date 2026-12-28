@@ -4,14 +4,14 @@ import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
 import { parseArgs } from 'util';
-import { verifyAllBuilds } from './verifyAllBuilds';
+import { verifyAllBuilds } from './verifyAllBuilds.js';
 import {
   getOnlyDeploymentDir,
   InventoryRow,
   OracleError,
   PresentationCodec,
   toProFileName,
-} from './verifyBuild';
+} from './verifyBuild.js';
 
 // The converter of the last verified production deploy.
 const BASELINE_COMMIT = 'ebe53cf9df08ae9d1b7fb285724a6becbf456340';
@@ -19,7 +19,7 @@ const LYRICS_COMMIT = 'e3f17db738937bc329ae5434e139080de0cc4cf3';
 const SONG_COUNT = 1941;
 const MACRO_UUID = '3ffd01b7-104f-499f-aac9-a13135006d0e';
 const NODE_MAJOR = '24';
-const REPO_ROOT = path.join(__dirname, '..');
+const REPO_ROOT = path.join(import.meta.dirname, '..');
 
 // An allowlist, so no Drive setting or credential of the caller reaches a build.
 const BUILD_ENV = {

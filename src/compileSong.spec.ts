@@ -1,14 +1,15 @@
-import * as migrator from '..';
-import { checkPresentationUuids } from '../corpus-oracle/comparePresentations';
+import { jest } from '@jest/globals';
+import * as migrator from '../index.js';
+import { checkPresentationUuids } from '../corpus-oracle/comparePresentations.js';
 import {
   createSongFileContent,
   deploymentConfigFixture,
-} from '../mocks/deployment';
-import { Presentation } from '../proto/presentation';
-import { compileSong } from './compileSong';
-import { convertSongToProPresenter7 } from './proPresenter7SongConverter';
-import { parseSong } from './songsParser';
-import type { Song } from './types';
+} from '../mocks/deployment.js';
+import { Presentation } from '../proto/presentation.js';
+import { compileSong } from './compileSong.js';
+import { convertSongToProPresenter7 } from './proPresenter7SongConverter.js';
+import { parseSong } from './songsParser.js';
+import type { Song } from './types.js';
 
 const ANY_SONG = parseSong(createSongFileContent('ANY_ID', 'ANY_HASH'));
 const SONG_WITH_REPEATED_CHORUS: Song = {
@@ -202,7 +203,7 @@ describe('compileSong', () => {
     },
   ])(
     'loads and runs without IO modules in $environment environment',
-    ({ env }) => {
+    async ({ env }) => {
       const originalEnv = process.env;
       const mismatches = new Map<string, number>();
       const expected = compileSong(
@@ -213,14 +214,16 @@ describe('compileSong', () => {
 
       try {
         process.env = env as NodeJS.ProcessEnv;
-        jest.isolateModules(() => {
-          IO_MODULES.forEach((name) =>
-            jest.doMock(name, () => {
+        await jest.isolateModulesAsync(async () => {
+          // The sources use `import`, but protobufjs uses `require`.
+          IO_MODULES.forEach((name) => {
+            const refuseToLoad = () => {
               throw new Error(`The compiler must not load "${name}".`);
-            }),
-          );
-          const isolated =
-            jest.requireActual<typeof import('./compileSong')>('./compileSong');
+            };
+            jest.doMock(name, refuseToLoad);
+            jest.unstable_mockModule(name, refuseToLoad);
+          });
+          const isolated = await import('./compileSong.js');
 
           expect(isolated.compileSong).not.toBe(compileSong);
           expect(
@@ -240,7 +243,10 @@ describe('compileSong', () => {
           );
         });
       } finally {
-        IO_MODULES.forEach((name) => jest.dontMock(name));
+        IO_MODULES.forEach((name) => {
+          jest.dontMock(name);
+          jest.unstable_unmockModule(name);
+        });
         process.env = originalEnv;
       }
 

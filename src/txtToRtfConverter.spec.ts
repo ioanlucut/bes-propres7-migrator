@@ -1,10 +1,14 @@
 import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { convertToRtf } from './txtToRtfConverter';
+import { convertToRtf } from './txtToRtfConverter.js';
 
 // Written for manual inspection in TextEdit or ProPresenter; git-ignored.
-const GENERATED_RTF_DIR = path.join(__dirname, '..', 'out_temp_for_tests');
+const GENERATED_RTF_DIR = path.join(
+  import.meta.dirname,
+  '..',
+  'out_temp_for_tests',
+);
 
 const writeGeneratedRtf = (fileName: string, rtfContent: string) => {
   fs.mkdirSync(GENERATED_RTF_DIR, { recursive: true });

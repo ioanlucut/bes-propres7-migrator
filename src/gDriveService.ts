@@ -1,12 +1,17 @@
 import fs from 'fs';
 import { auth, drive } from '@googleapis/drive';
 import pMap from 'p-map';
-import { drive_v3 } from '@googleapis/drive/v3';
-import { logProcessingFile } from './core';
-import { ConvertedFileStats, SongsInventoryManifest } from './types';
+import type { drive_v3 } from '@googleapis/drive';
+import { logProcessingFile } from './core.js';
+import { ConvertedFileStats, SongsInventoryManifest } from './types.js';
 import assert from 'node:assert';
-import { first, size } from 'lodash';
-import { MANIFEST_FILE_NAME, SONGS_TO_BE_DELETED_FILE_NAME } from './constants';
+import lodash from 'lodash';
+import {
+  MANIFEST_FILE_NAME,
+  SONGS_TO_BE_DELETED_FILE_NAME,
+} from './constants.js';
+
+const { first, size } = lodash;
 
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 const DEFAULT_PP7_MIME_FILE = 'application/octet-stream';
@@ -98,9 +103,7 @@ export const uploadAssetsToGDrive = async (
     await pMap(
       convertedFilesStats,
       async ({ songFileName, songFilePath }) =>
-        (
-          await getGoogleDriveClient()
-        ).files.create({
+        (await getGoogleDriveClient()).files.create({
           requestBody: {
             name: songFileName,
             mimeType: DEFAULT_PP7_MIME_FILE,

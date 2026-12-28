@@ -1,11 +1,11 @@
-import { parseSong } from './songsParser';
+import { parseSong } from './songsParser.js';
 import {
   SIMPLE_SONG_MOCK_FILE_CONTENT,
   SONG_WITH_MISMATCHING_SEQUENCE_MOCK_FILE_CONTENT,
   SONG_WITH_SUBSECTIONS_MOCK_FILE_CONTENT,
-} from '../mocks';
-import { createAdvancedSongMock } from './core';
-import { DOUBLE_LINE_TUPLE } from './constants';
+} from '../mocks/index.js';
+import { createAdvancedSongMock } from './core.js';
+import { DOUBLE_LINE_TUPLE } from './constants.js';
 
 describe('songsParser', () => {
   it('should work correctly with a simple song', () => {

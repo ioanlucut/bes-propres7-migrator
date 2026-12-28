@@ -1,13 +1,24 @@
+import { jest } from '@jest/globals';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
   createSongFileContent,
   deploymentConfigFixture,
-} from '../mocks/deployment';
-import { convertSongsToPP7FormatRemotely } from './gDriveConverterRunner';
+} from '../mocks/deployment.js';
 
-const mockFiles = { create: jest.fn(), get: jest.fn(), list: jest.fn() };
+type CreateRequest = {
+  requestBody: { name: string; mimeType: string; parents: string[] };
+  media: { mimeType: string; body?: fs.ReadStream };
+};
+
+type DriveRequest<Request> = (request: Request) => Promise<{ data: unknown }>;
+
+const mockFiles = {
+  create: jest.fn<DriveRequest<CreateRequest>>(),
+  get: jest.fn<DriveRequest<{ fileId: string; alt?: string }>>(),
+  list: jest.fn<DriveRequest<{ q: string }>>(),
+};
 const mockAuthClient = { setCredentials: jest.fn() };
 const mockCreateAuthClient = jest.fn();
 const mockCreateDrive = jest.fn();
@@ -17,7 +28,7 @@ const mockCreateDrive = jest.fn();
 // beyond the first and retries are not covered, nor is the client that
 // `gDriveService` keeps between runs. A release is not atomic, and the partial
 // folder a failed one leaves in Drive is current behavior, not a guarantee.
-jest.mock('@googleapis/drive', () => ({
+jest.unstable_mockModule('@googleapis/drive', () => ({
   auth: {
     OAuth2: function (...args: unknown[]) {
       return mockCreateAuthClient(...args);
@@ -26,10 +37,9 @@ jest.mock('@googleapis/drive', () => ({
   drive: (...args: unknown[]) => mockCreateDrive(...args),
 }));
 
-type CreateRequest = {
-  requestBody: { name: string; mimeType: string; parents: string[] };
-  media: { mimeType: string; body?: fs.ReadStream };
-};
+// Static imports run before the replacement above, so this one must wait.
+const { convertSongsToPP7FormatRemotely } =
+  await import('./gDriveConverterRunner.js');
 
 type DriveEntry = {
   id: string;
@@ -186,17 +196,15 @@ describe('gDriveConverterRunner', () => {
     beforeUploadCompletes = () => undefined;
     mockCreateAuthClient.mockReturnValue(mockAuthClient);
     mockCreateDrive.mockReturnValue({ files: mockFiles });
-    mockFiles.create.mockImplementation(
-      async ({ requestBody, media }: CreateRequest) => {
-        const { name, mimeType, parents } = requestBody;
-        startedUploads.push(name);
-        const content = await readStream(media.body);
-        await beforeUploadCompletes(name);
-        const id = addEntry({ name, mimeType, parent: parents[0], content });
-        return { data: { id, name } };
-      },
-    );
-    mockFiles.list.mockImplementation(async ({ q }: { q: string }) => {
+    mockFiles.create.mockImplementation(async ({ requestBody, media }) => {
+      const { name, mimeType, parents } = requestBody;
+      startedUploads.push(name);
+      const content = await readStream(media.body);
+      await beforeUploadCompletes(name);
+      const id = addEntry({ name, mimeType, parent: parents[0], content });
+      return { data: { id, name } };
+    });
+    mockFiles.list.mockImplementation(async ({ q }) => {
       const [, parent, field, value] =
         /^'(.+)' in parents and (mimeType|name) = '(.+)'$/.exec(q) ?? [];
       return {
@@ -209,18 +217,16 @@ describe('gDriveConverterRunner', () => {
         },
       };
     });
-    mockFiles.get.mockImplementation(
-      async ({ fileId, alt }: { fileId: string; alt?: string }) => {
-        const entry = entries.find(({ id }) => id === fileId);
-        // Like Drive, answer with the metadata unless the content is requested.
-        return {
-          data:
-            alt === 'media'
-              ? JSON.parse(String(entry?.content))
-              : { id: entry?.id, name: entry?.name },
-        };
-      },
-    );
+    mockFiles.get.mockImplementation(async ({ fileId, alt }) => {
+      const entry = entries.find(({ id }) => id === fileId);
+      // Like Drive, answer with the metadata unless the content is requested.
+      return {
+        data:
+          alt === 'media'
+            ? JSON.parse(String(entry?.content))
+            : { id: entry?.id, name: entry?.name },
+      };
+    });
 
     // Streams and file-system callbacks rely on the real versions of these.
     jest
@@ -452,11 +458,11 @@ describe('gDriveConverterRunner', () => {
     it('connects to Drive v3 with the configured OAuth client', async () => {
       let deployWithNewClient = convertSongsToPP7FormatRemotely;
       // A fresh module, because the service keeps its client between runs.
-      jest.isolateModules(() => {
-        deployWithNewClient = jest.requireActual<
-          typeof import('./gDriveConverterRunner')
-        >('./gDriveConverterRunner').convertSongsToPP7FormatRemotely;
+      await jest.isolateModulesAsync(async () => {
+        ({ convertSongsToPP7FormatRemotely: deployWithNewClient } =
+          await import('./gDriveConverterRunner.js'));
       });
+      expect(deployWithNewClient).not.toBe(convertSongsToPP7FormatRemotely);
 
       await deployWithNewClient({
         sourceDir,

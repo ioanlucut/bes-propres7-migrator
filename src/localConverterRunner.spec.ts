@@ -1,11 +1,12 @@
+import { jest } from '@jest/globals';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
   createSongFileContent,
   deploymentConfigFixture,
-} from '../mocks/deployment';
-import { convertSongsToPP7FormatLocally } from './localConverterRunner';
+} from '../mocks/deployment.js';
+import { convertSongsToPP7FormatLocally } from './localConverterRunner.js';
 
 // Literal on purpose: other tools rely on these names, so a rename must fail.
 const MANIFEST_FILE_NAME = 'manifest.json';
@@ -20,7 +21,7 @@ describe('localConverterRunner', () => {
   let tempDir: string;
   let sourceDir: string;
   let baseLocalDir: string;
-  let consoleLogSpy: jest.SpyInstance;
+  let consoleLogSpy: jest.Spied<typeof console.log>;
 
   const writeSong = (fileName: string, id: string, contentHash: string) => {
     const filePath = path.join(sourceDir, fileName);

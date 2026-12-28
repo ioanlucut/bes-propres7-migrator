@@ -1,4 +1,4 @@
-// Jest Snapshot v1, https://goo.gl/fbAQLP
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
 
 exports[`txtToRtfConverter should convert to expected \`rtf\` correctly 1`] = `
 "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2709

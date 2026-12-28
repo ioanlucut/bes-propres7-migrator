@@ -1,4 +1,4 @@
-// Jest Snapshot v1, https://goo.gl/fbAQLP
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
 
 exports[`proPresenter7SongConverter Advanced song (w/ subsection) should convert to a presentation w/ settings correctly 1`] = `
 {

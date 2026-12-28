@@ -3,9 +3,9 @@ import {
   Config,
   convertSongsToPP7FormatLocally,
   convertSongsToPP7FormatRemotely,
-} from './';
-import { Presentation_CCLI } from './proto/presentation';
-import { Font } from './proto/font';
+} from './index.js';
+import { Presentation_CCLI } from './proto/presentation.js';
+import { Font } from './proto/font.js';
 
 dotenv.config();
 

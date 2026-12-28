@@ -1,15 +1,6 @@
 import chalk from 'chalk';
-import {
-  filter,
-  first,
-  includes,
-  last,
-  parseInt,
-  size,
-  trim,
-  uniq,
-} from 'lodash';
-import { SequenceChar, SongMeta } from './types';
+import lodash from 'lodash';
+import { SequenceChar, SongMeta } from './types.js';
 import {
   COLON,
   COMMA,
@@ -19,8 +10,10 @@ import {
   HASH,
   NEW_LINE_TUPLE,
   TEST_ENV,
-} from './constants';
+} from './constants.js';
 import assert from 'node:assert';
+
+const { filter, first, includes, last, parseInt, size, trim, uniq } = lodash;
 
 const MISSING_SEQUENCE_NUMBER = 1;
 

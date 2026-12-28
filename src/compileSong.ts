@@ -1,10 +1,10 @@
-import { Presentation } from '../proto/presentation';
+import { Presentation } from '../proto/presentation.js';
 import {
   type Config,
   type ConverterDependencies,
   convertSongToProPresenter7,
-} from './proPresenter7SongConverter';
-import type { Song } from './types';
+} from './proPresenter7SongConverter.js';
+import type { Song } from './types.js';
 
 /** Compiles a song to the bytes of a `.pro` file, without any IO. */
 export const compileSong = (

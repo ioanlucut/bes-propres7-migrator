@@ -1,11 +1,11 @@
 import fs from 'fs';
 import path from 'path';
-import { getMatchingGroup } from './proPresenterMatchingGroupDeriver';
-import { parseSong } from './songsParser';
+import { getMatchingGroup } from './proPresenterMatchingGroupDeriver.js';
+import { parseSong } from './songsParser.js';
 
 // Keeps the Markdown honest: examples must parse, tables must match the code, and links must resolve.
 
-const ROOT = path.join(__dirname, '..');
+const ROOT = path.join(import.meta.dirname, '..');
 const IGNORED_DIRS = ['.git', '.idea', 'node_modules'];
 
 const readDoc = (relativePath: string) =>
