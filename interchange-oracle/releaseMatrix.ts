@@ -7,6 +7,7 @@ import {
 } from '../corpus-oracle/comparePresentations.js';
 import {
   type InventoryRow,
+  OracleError,
   type PresentationCodec,
   toProFileName,
 } from '../corpus-oracle/verifyBuild.js';
@@ -21,18 +22,15 @@ import {
 // Literal on purpose: the presentation computers rely on these names.
 const MANIFEST = 'manifest.json';
 const REMOVALS = 'songsToBeDeleted.json';
-const RTF_MISMATCH =
-  'cues[].actions[].slide.presentation.baseSlide.elements[].element.text.rtfData: bytes differ';
 
 const ADDED_ID = 'ExampLeSongAdded111111';
 const ADDED_FILE_NAME = 'Interchange added song.txt';
-const RENAMED_FILE_NAME = 'Interchange renamed song.txt';
+export const RENAMED_FILE_NAME = 'Interchange renamed song.txt';
 
 export type ExpectedSong = {
   fileName: string;
-  /** A `.pro` file with the same content, or before its edit if `isEdited`. */
-  reference?: string;
-  isEdited?: boolean;
+  /** A verified `.pro` file that is equal except for its generated UUIDs. */
+  reference: string;
 };
 
 export type ExpectedRelease = {
@@ -47,9 +45,11 @@ export type ExpectedRelease = {
 };
 
 type VerifierOptions = {
-  baseDir: string;
   macroUuid: string;
   codec: PresentationCodec;
+  year: number;
+  /** Every generated UUID so far. Verified releases must not repeat one. */
+  usedUuids: Set<string>;
 };
 
 const toSortedJson = (values: Iterable<string>) =>
@@ -79,20 +79,55 @@ export const toInventory = (songs: BundleSong[]): InventoryRow[] => {
     .sort((a, b) => collator.compare(a.fileName, b.fileName));
 };
 
-/**
- * Compares releases with what they should contain. No generated UUID may occur
- * twice, neither in `baseDir` nor in any release that was verified before.
- */
+/** The number of removed songs, or `null` unless the file lists only texts. */
+const countRemovals = (content?: Buffer) => {
+  const removals = parseJson(content);
+  return Array.isArray(removals) &&
+    removals.every((name) => typeof name === 'string')
+    ? removals.length
+    : null;
+};
+
+const isTimeOfYear = (name: string, year: number) => {
+  const [, date, time] =
+    /^(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}:\d{2})$/.exec(name) ?? [];
+  const isoDate = `${date}T${time}.000Z`;
+  const parsedDate = new Date(isoDate);
+  return (
+    !Number.isNaN(parsedDate.getTime()) &&
+    // Rejects days such as February 30.
+    parsedDate.toISOString() === isoDate &&
+    parsedDate.getUTCFullYear() === year
+  );
+};
+
+/** For a build that was already verified, so its findings are dropped. */
+export const addUuidsOfBuild = (
+  dir: string,
+  { codec, macroUuid }: Pick<VerifierOptions, 'codec' | 'macroUuid'>,
+  usedUuids: Set<string>,
+) =>
+  readFolder(dir).files.forEach((content, name) => {
+    if (name.endsWith('.pro')) {
+      checkPresentationUuids(
+        codec.decode(content),
+        macroUuid,
+        usedUuids,
+        new Map(),
+      );
+    }
+  });
+
+/** Compares releases with what they should contain. */
 export const createReleaseVerifier = ({
-  baseDir,
   macroUuid,
   codec,
+  year,
+  usedUuids,
 }: VerifierOptions) => {
-  const usedUuids = new Set<string>();
-
   const getSongMismatches = (
     content: Buffer | undefined,
-    { reference, isEdited }: ExpectedSong,
+    { reference }: ExpectedSong,
   ) => {
     try {
       const presentation = codec.decode(content as Buffer);
@@ -100,37 +135,28 @@ export const createReleaseVerifier = ({
       const differences: Mismatches = new Map();
 
       checkPresentationUuids(presentation, macroUuid, usedUuids, mismatches);
-      if (reference) {
-        comparePresentations(
-          codec.decode(fs.readFileSync(reference)),
-          presentation,
-          differences,
-        );
-      }
-      if (!isSame([...differences], isEdited ? [[RTF_MISMATCH, 1]] : [])) {
-        mismatches.set('content differs', 1);
-      }
-      return [...mismatches.keys()];
+      comparePresentations(
+        codec.decode(fs.readFileSync(reference)),
+        presentation,
+        differences,
+      );
+      return [
+        ...mismatches.keys(),
+        ...(differences.size ? ['content differs'] : []),
+        // The decoder skips unknown fields silently.
+        ...(content?.equals(codec.encode(presentation).finish())
+          ? []
+          : ['re-encoding changes the bytes']),
+      ];
     } catch {
       return ['cannot be decoded'];
     }
   };
 
-  [...readFolder(baseDir).files]
-    .filter(([name]) => name !== MANIFEST)
-    .forEach(([, content]) =>
-      checkPresentationUuids(
-        codec.decode(content),
-        macroUuid,
-        usedUuids,
-        new Map(),
-      ),
-    );
-
-  return (
-    { failed, driveClients, staged, published }: Release,
-    expected: ExpectedRelease,
-  ) => {
+  return (release: Release, expected: ExpectedRelease) => {
+    const { failed, driveClients, duplicateUploads } = release;
+    const [staged] = release.staged ?? [];
+    const [published] = release.published;
     const mismatches = new Set<string>();
     const check = (isCorrect: boolean, message: string) => {
       if (!isCorrect) {
@@ -143,6 +169,9 @@ export const createReleaseVerifier = ({
       driveClients === (expected.driveClients ?? 1),
       'drive: client count differs',
     );
+    check(duplicateUploads === 0, 'drive: uploaded a file twice');
+    check(release.published.length <= 1, 'drive: published several folders');
+    check((release.staged ?? []).length <= 1, 'staging: wrote several folders');
 
     const checkPublished = (folder: Folder, names: string[]) => {
       const uploaded = [...folder.files.keys()];
@@ -166,6 +195,11 @@ export const createReleaseVerifier = ({
         ),
         'drive: bytes differ from staging',
       );
+      check(
+        !names.includes(REMOVALS) ||
+          countRemovals(folder.files.get(REMOVALS)) !== null,
+        'drive: removal list is malformed',
+      );
     };
 
     if (published && expected.published) {
@@ -176,6 +210,10 @@ export const createReleaseVerifier = ({
     }
 
     if (staged && expected.songs) {
+      check(
+        isTimeOfYear(staged.name, year),
+        'staging: folder is not a time of this year',
+      );
       check(
         toSortedJson(staged.files.keys()) ===
           toSortedJson([
@@ -204,6 +242,10 @@ export const createReleaseVerifier = ({
       );
     } else {
       check(!staged, 'staging: wrote files');
+      check(
+        Boolean(expected.songs) || !release.staged,
+        'staging: created the output folder',
+      );
       check(!expected.songs, 'staging: wrote nothing');
     }
 
@@ -211,44 +253,55 @@ export const createReleaseVerifier = ({
   };
 };
 
-const toEditedSong = (song: BundleSong): BundleSong => ({
-  ...song,
-  contentHash: song.contentHash === 'abcdef' ? 'abcdee' : 'abcdef',
-  sections: song.sections.map((section, index) =>
-    index === song.sections.length - 1
-      ? { ...section, text: `${section.text} edited` }
-      : section,
-  ),
-});
-
-type MatrixOptions = VerifierOptions & {
+export type MatrixOptions = VerifierOptions & {
+  /** A verified full release of `songs`, on which the releases build. */
+  baseDir: string;
+  /** A verified full release of `editedSongs`. */
+  editedDir: string;
   songs: BundleSong[];
+  /** The same songs in the same order, one of them with another text. */
+  editedSongs: BundleSong[];
   release: Releaser;
 };
 
-/** The songs are taken by the order of the inventory, like the removal list. */
-const createFixture = ({ baseDir, songs }: MatrixOptions) => {
-  const byId = new Map(songs.map((song) => [song.id, song]));
-  const ordered = toInventory(songs).map(
-    ({ id }) => byId.get(id) as BundleSong,
+/** The other songs keep the order of the inventory, like the removal list. */
+export const createFixture = ({
+  baseDir,
+  editedDir,
+  songs,
+  editedSongs,
+}: MatrixOptions) => {
+  const edits = editedSongs.filter(
+    ({ contentHash }, index) => contentHash !== songs[index].contentHash,
   );
-  const [first, second, third, ...others] = ordered;
-  const toReference = ({ fileName }: BundleSong) =>
-    path.join(baseDir, toProFileName(fileName));
-  const toExpected = (song: BundleSong): ExpectedSong => ({
-    fileName: song.fileName,
-    reference: toReference(song),
+
+  if (edits.length !== 1) {
+    throw new OracleError('Expected one edited song.');
+  }
+
+  const [editedFirst] = edits;
+  const byId = new Map(songs.map((song) => [song.id, song]));
+  const first = byId.get(editedFirst.id) as BundleSong;
+  const [second, third, ...others] = toInventory(songs)
+    .filter(({ id }) => id !== first.id)
+    .map(({ id }) => byId.get(id) as BundleSong);
+  const toExpected = ({ fileName }: BundleSong): ExpectedSong => ({
+    fileName,
+    reference: path.join(baseDir, toProFileName(fileName)),
   });
 
   return {
-    songs: ordered,
+    songs: [first, second, third, ...others],
     first,
     second,
     third,
     others,
     toExpected,
-    editedFirst: toEditedSong(first),
-    expectedEdit: { ...toExpected(first), isEdited: true },
+    editedFirst,
+    expectedEdit: {
+      fileName: first.fileName,
+      reference: path.join(editedDir, toProFileName(first.fileName)),
+    },
     base: readFolder(baseDir),
   };
 };
@@ -257,6 +310,15 @@ const toFiles = (songs: ExpectedSong[], ...lists: string[]) => [
   ...lists,
   ...songs.map(({ fileName }) => toProFileName(fileName)),
 ];
+
+export const toIncrementalRelease = (
+  songs: ExpectedSong[],
+  removals: string[],
+) => ({
+  songs,
+  removals,
+  published: toFiles(songs, MANIFEST, REMOVALS),
+});
 
 /** Releases changed libraries over the full release in `baseDir`. */
 export const runReleaseMatrix = async (options: MatrixOptions) => {
@@ -294,12 +356,10 @@ export const runReleaseMatrix = async (options: MatrixOptions) => {
 
     cases.push({
       name,
-      songs: [...(result.published?.files.keys() ?? [])].filter((file) =>
+      songs: [...(result.published[0]?.files.keys() ?? [])].filter((file) =>
         file.endsWith('.pro'),
       ).length,
-      removals: result.published?.files.has(REMOVALS)
-        ? (parseJson(result.published.files.get(REMOVALS)) as string[]).length
-        : null,
+      removals: countRemovals(result.published[0]?.files.get(REMOVALS)),
       mismatches,
     });
     return nextDrive;
@@ -311,17 +371,7 @@ export const runReleaseMatrix = async (options: MatrixOptions) => {
     changed: ExpectedSong[],
     removals: string[],
     drive?: Folder[],
-  ) =>
-    run(
-      name,
-      library,
-      {
-        songs: changed,
-        removals,
-        published: toFiles(changed, MANIFEST, REMOVALS),
-      },
-      { drive },
-    );
+  ) => run(name, library, toIncrementalRelease(changed, removals), { drive });
 
   const fullRelease = (released: ExpectedSong[]) => ({
     songs: released,
@@ -411,8 +461,9 @@ export const runReleaseMatrix = async (options: MatrixOptions) => {
     fullRelease(allWithEdit),
     { drive: withoutSong, force: true },
   );
+  // Outside the root, no query of a release finds the folder.
   await runIncremental(
-    'run after deleting the partial folder',
+    'run with the partial folder outside the root',
     edited,
     [expectedEdit],
     [],
@@ -440,112 +491,170 @@ export const runReleaseMatrix = async (options: MatrixOptions) => {
   return cases;
 };
 
-/** Damages a correct release in memory. Each damage must be reported. */
+/** Damages a correct release in memory, and expects exactly these findings. */
 export const runReleaseControls = async (options: MatrixOptions) => {
-  const { baseDir, release } = options;
+  const { codec, editedDir, release, usedUuids, year } = options;
   const { editedFirst, second, third, others, base, expectedEdit } =
     createFixture(options);
   const library = [editedFirst, second, ...others];
   const songFile = toProFileName(editedFirst.fileName);
+  const secondFile = toProFileName(second.fileName);
   const good = await release({ songs: library, drive: [base] });
   const expected: ExpectedRelease = {
     inventory: toInventory(library),
-    songs: [expectedEdit],
-    removals: [third.fileName],
-    published: [MANIFEST, REMOVALS, songFile],
+    ...toIncrementalRelease([expectedEdit], [third.fileName]),
   };
-  const isRejected = (
-    tamper: (
-      staged: Map<string, Buffer>,
-      published: Map<string, Buffer>,
-    ) => void,
-    tamperedExpectation = expected,
-  ) => {
-    const copy = (folder?: Folder): Folder => ({
-      name: String(folder?.name),
-      files: new Map(folder?.files),
-    });
-    const [staged, published] = [copy(good.staged), copy(good.published)];
-    tamper(staged.files, published.files);
-    return createReleaseVerifier(options)(
-      { ...good, staged, published },
-      tamperedExpectation,
-    );
-  };
-  const replaceBoth =
-    (name: string, content: Buffer) =>
-    (...folders: Map<string, Buffer>[]) =>
-      folders.forEach((files) => files.set(name, content));
-  const manifest = parseJson(good.staged?.files.get(MANIFEST)) as {
-    inventory: InventoryRow[];
-  };
+  const uuidsBefore = new Set(usedUuids);
 
-  if (isRejected(() => undefined).length) {
+  if (createReleaseVerifier(options)(good, expected).length) {
     return [];
   }
 
-  return [
+  const [stagedFolder] = good.staged as Folder[];
+  const [publishedFolder] = good.published;
+  const song = stagedFolder.files.get(songFile) as Buffer;
+  const manifest = parseJson(stagedFolder.files.get(MANIFEST)) as {
+    inventory: InventoryRow[];
+    updatedOn: string;
+  };
+  const withFile = (
+    { name, files }: Folder,
+    file: string,
+    content: Buffer,
+  ): Folder => ({ name, files: new Map(files).set(file, content) });
+  const published = (file: string, content: Buffer) => ({
+    published: [withFile(publishedFolder, file, content)],
+  });
+  const both = (file: string, content: Buffer) => ({
+    ...published(file, content),
+    staged: [withFile(stagedFolder, file, content)],
+  });
+  const bothManifests = (change: object) =>
+    both(MANIFEST, Buffer.from(JSON.stringify({ ...manifest, ...change })));
+  const renamedFolders = (name: string) => {
+    const changed = bothManifests({ updatedOn: name });
+    return {
+      staged: changed.staged.map((folder) => ({ ...folder, name })),
+      published: changed.published.map((folder) => ({ ...folder, name })),
+    };
+  };
+  const withoutSong = (() => {
+    const files = new Map(publishedFolder.files);
+    files.delete(songFile);
+    return { published: [{ ...publishedFolder, files }] };
+  })();
+  const damagedRtf = (() => {
+    // A copy, because the decoded bytes share the memory of their input.
+    const presentation = codec.decode(Buffer.from(song));
+    const rtf = presentation.cues
+      .flatMap(({ actions }) => actions)
+      .flatMap(({ slide }) => slide?.presentation?.baseSlide?.elements ?? [])
+      .map(({ element }) => element?.text?.rtfData)
+      .filter((data) => data?.length)
+      .at(-1) as Uint8Array;
+    rtf[rtf.length - 1] ^= 1;
+    return Buffer.from(codec.encode(presentation).finish());
+  })();
+  const controls: {
+    name: string;
+    expected: string[];
+    change?: Partial<Release>;
+    expectation?: Partial<ExpectedRelease>;
+  }[] = [
     {
       name: 'song is not uploaded',
-      expected: 'drive: files differ',
-      mismatches: isRejected((_staged, published) =>
-        published.delete(songFile),
-      ),
+      expected: ['drive: files differ'],
+      change: withoutSong,
     },
     {
       name: 'unchanged song is uploaded',
-      expected: 'drive: files differ',
-      mismatches: isRejected((_staged, published) =>
-        published.set(
-          toProFileName(second.fileName),
-          base.files.get(toProFileName(second.fileName)) as Buffer,
-        ),
-      ),
-    },
-    {
-      name: 'removal list is empty',
-      expected: 'staging: removal list differs',
-      mismatches: isRejected(replaceBoth(REMOVALS, Buffer.from('[]'))),
-    },
-    {
-      name: 'manifest row is missing',
-      expected: 'staging: manifest differs',
-      mismatches: isRejected(
-        replaceBoth(
-          MANIFEST,
-          Buffer.from(
-            JSON.stringify({
-              ...manifest,
-              inventory: manifest.inventory.slice(1),
-            }),
-          ),
-        ),
-      ),
+      expected: ['drive: files differ', 'drive: bytes differ from staging'],
+      change: published(secondFile, base.files.get(secondFile) as Buffer),
     },
     {
       name: 'uploaded bytes differ',
-      expected: 'drive: bytes differ from staging',
-      mismatches: isRejected((_staged, published) =>
-        published.set(songFile, Buffer.alloc(1)),
+      expected: ['drive: bytes differ from staging'],
+      change: published(songFile, Buffer.alloc(1)),
+    },
+    {
+      name: 'removal list is empty',
+      expected: ['staging: removal list differs'],
+      change: both(REMOVALS, Buffer.from('[]')),
+    },
+    {
+      name: 'manifest row is missing',
+      expected: ['staging: manifest differs'],
+      change: bothManifests({ inventory: manifest.inventory.slice(1) }),
+    },
+    {
+      name: 'manifest timestamp differs from its folder',
+      expected: ['staging: manifest differs'],
+      change: bothManifests({ updatedOn: `${year}-01-01-00:00:00` }),
+    },
+    {
+      name: 'folder is named after a day that does not exist',
+      expected: ['staging: folder is not a time of this year'],
+      change: renamedFolders(`${year}-02-30-00:00:00`),
+    },
+    {
+      name: 'folder is from another year',
+      expected: ['staging: folder is not a time of this year'],
+      change: renamedFolders(`${year - 1}-01-01-00:00:00`),
+    },
+    {
+      name: 'one RTF byte differs',
+      expected: ['song: content differs'],
+      change: both(songFile, damagedRtf),
+    },
+    {
+      name: 'song holds a field the decoder does not know',
+      expected: ['song: re-encoding changes the bytes'],
+      // Field 15000 with the value 1.
+      change: both(
+        songFile,
+        Buffer.concat([song, Buffer.from([0xc0, 0xa9, 0x07, 0x01])]),
       ),
     },
     {
       name: 'song repeats an earlier conversion',
-      expected: 'song: uuid: UUID is not fresh',
-      mismatches: isRejected(
-        replaceBoth(songFile, fs.readFileSync(path.join(baseDir, songFile))),
-      ),
+      expected: ['song: UUID is not fresh'],
+      change: both(songFile, fs.readFileSync(path.join(editedDir, songFile))),
+    },
+    {
+      name: 'file is uploaded twice',
+      expected: ['drive: uploaded a file twice'],
+      change: { duplicateUploads: 1 },
+    },
+    {
+      name: 'second Drive folder is created',
+      expected: ['drive: published several folders'],
+      change: { published: [publishedFolder, publishedFolder] },
+    },
+    {
+      name: 'second staging folder is created',
+      expected: ['staging: wrote several folders'],
+      change: { staged: [stagedFolder, stagedFolder] },
     },
     {
       name: 'folder is published without a change',
-      expected: 'drive: published a folder',
-      mismatches: isRejected(() => undefined, {
-        ...expected,
-        published: undefined,
-      }),
+      expected: ['drive: published a folder'],
+      expectation: { published: undefined },
     },
-  ].map(({ name, expected: expectedMismatch, mismatches }) => ({
-    name,
-    rejected: mismatches.includes(expectedMismatch),
-  }));
+  ];
+
+  return controls.map(({ name, expected: findings, change, expectation }) => {
+    const mismatches = createReleaseVerifier({
+      ...options,
+      usedUuids: new Set(uuidsBefore),
+    })({ ...good, ...change }, { ...expected, ...expectation });
+    // A repeated song reports each kind of UUID on its own.
+    const kinds = mismatches.map((mismatch) =>
+      mismatch.replace(/^song: .*: (?=UUID is not fresh$)/, 'song: '),
+    );
+
+    return {
+      name,
+      rejected: toSortedJson(new Set(kinds)) === toSortedJson(findings),
+    };
+  });
 };

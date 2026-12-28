@@ -12,6 +12,7 @@ import {
 import { type BundleSong, createReleaser, readFolder } from './fakeDrive.js';
 import { runMacScenario } from './macSync.js';
 import {
+  addUuidsOfBuild,
   createReleaseVerifier,
   runReleaseControls,
   runReleaseMatrix,
@@ -21,7 +22,7 @@ import {
 // Runs inside the extracted candidate, on the builds that `run.ts` made. Its
 // output may name songs, so `run.ts` only reads the results file.
 const SONG_COUNT = 1941;
-const RELEASE_CONTROL_COUNT = 7;
+const RELEASE_CONTROL_COUNT = 15;
 const MACRO_UUID = '3ffd01b7-104f-499f-aac9-a13135006d0e';
 
 const workDir = process.argv[2];
@@ -98,7 +99,7 @@ const getEnvironment = () => {
 const inventory = readInventory(toPath('exporter', 'verified'));
 const editedInventory = readInventory(toPath('exporter-edited', 'verified'));
 const songs = readBundle('bundle', inventory);
-readBundle('bundle-edited', editedInventory);
+const editedSongs = readBundle('bundle-edited', editedInventory);
 
 const editedRows = inventory.filter(
   ({ contentHash }, index) =>
@@ -138,15 +139,28 @@ const parity = verifyAllBuilds({
   codec,
 });
 
+// One set for everything from here on, so no release may repeat a UUID of a
+// parity build or of another release. Each build is added once.
+const verifierOptions = {
+  macroUuid: MACRO_UUID,
+  codec,
+  year: environment.year,
+  usedUuids: new Set<string>(),
+};
+const { usedUuids } = verifierOptions;
+Object.values(dirs).forEach((dir) =>
+  addUuidsOfBuild(dir, verifierOptions, usedUuids),
+);
+const parityUuids = usedUuids.size;
+if (parityUuids !== parity.distinctUuids) {
+  throw new OracleError('The parity builds share generated UUIDs.');
+}
+const verify = createReleaseVerifier(verifierOptions);
+
 const switches = [
   { name: 'text-to-json', baseDir: dirs.baseline },
   { name: 'json-to-text', baseDir: dirs.candidate },
 ].flatMap(({ name, baseDir }) => {
-  const verify = createReleaseVerifier({
-    baseDir,
-    macroUuid: MACRO_UUID,
-    codec,
-  });
   const getStaged = (outName: string) => {
     const names = fs
       .readdirSync(toPath(outName))
@@ -155,17 +169,22 @@ const switches = [
     if (names.length !== 1) {
       throw new OracleError('Expected one new deployment folder.');
     }
-    return readFolder(toPath(outName, names[0]));
+    return [readFolder(toPath(outName, names[0]))];
   };
-  const local = { failed: false, driveClients: 0 };
+  const local = {
+    failed: false,
+    driveClients: 0,
+    duplicateUploads: 0,
+    published: [],
+  };
   const noChange = getStaged(`out-${name}`);
   const oneEdit = getStaged(`out-${name}-edited`);
-  const reference = path.join(baseDir, toProFileName(editedFileName));
+  const reference = path.join(dirs.baselineEdit, toProFileName(editedFileName));
 
   return [
     {
       name: `${name}, unchanged library`,
-      stagedSongs: noChange.files.size - 1,
+      stagedSongs: noChange[0].files.size - 1,
       mismatches: verify(
         { ...local, staged: noChange },
         { inventory, songs: [], driveClients: 0 },
@@ -173,12 +192,12 @@ const switches = [
     },
     {
       name: `${name}, edited song`,
-      stagedSongs: oneEdit.files.size - 1,
+      stagedSongs: oneEdit[0].files.size - 1,
       mismatches: verify(
         { ...local, staged: oneEdit },
         {
           inventory: editedInventory,
-          songs: [{ fileName: editedFileName, reference, isEdited: true }],
+          songs: [{ fileName: editedFileName, reference }],
           driveClients: 0,
         },
       ),
@@ -191,22 +210,21 @@ const release = createReleaser({
   workDir: scratchDir,
 });
 const matrix = {
+  ...verifierOptions,
   baseDir: dirs.baseline,
+  editedDir: dirs.baselineEdit,
   songs,
+  editedSongs,
   release,
-  macroUuid: MACRO_UUID,
-  codec,
 };
 const releases = await runReleaseMatrix(matrix);
 const releaseControls = await runReleaseControls(matrix);
 const macSync = await runMacScenario({
+  ...matrix,
   syncDir: toPath('mac-sync', 'client-sync-macos', 'template'),
   workDir: scratchDir,
-  v1Dir: dirs.baseline,
   v2Dir: dirs.candidate,
   v2RepeatDir: dirs.candidateRepeat,
-  songs,
-  release,
 });
 
 if (getEnvironment().year !== environment.year) {
@@ -227,6 +245,7 @@ fs.writeFileSync(
     environment,
     songs: inventory.length,
     parity,
+    distinctUuids: { parityBuilds: parityUuids, withReleases: usedUuids.size },
     switches,
     releases,
     releaseControls,

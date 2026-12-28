@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn, spawnSync } from 'child_process';
+import { type ChildProcess, spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,6 +7,7 @@ import {
   getOnlyDeploymentDir,
   OracleError,
 } from '../corpus-oracle/verifyBuild.js';
+import { git, isDirectoryOutsideGit } from './git.js';
 
 // The text converter of the last verified production deploy.
 const TEXT_COMMIT = 'ebe53cf9df08ae9d1b7fb285724a6becbf456340';
@@ -17,22 +18,6 @@ const NODE_MAJOR = '24';
 const NPM_CACHE =
   process.env.npm_config_cache ?? path.join(os.homedir(), '.npm');
 const REPO_ROOT = path.join(import.meta.dirname, '..');
-
-const runGit = (repo: string, ...args: string[]) =>
-  spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
-
-const git = (repo: string, ...args: string[]) => {
-  const { status, stdout } = runGit(repo, ...args);
-
-  if (status !== 0) {
-    throw new OracleError(`"git ${args[0]}" failed. Is the commit available?`);
-  }
-  return stdout.trim();
-};
-
-const isDirectoryOutsideGit = (dir: string) =>
-  Boolean(fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) &&
-  runGit(dir, 'rev-parse', '--git-dir').status !== 0;
 
 const parseOptions = () => {
   const { lyrics = '', report = '' } = parseArgs({

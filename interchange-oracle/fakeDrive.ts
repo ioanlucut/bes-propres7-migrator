@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { setTimeout as sleep } from 'timers/promises';
+import { OracleError } from '../corpus-oracle/verifyBuild.js';
 import { runDeploy } from '../src/cli/runDeploy.js';
 import { getVersionedDir } from '../src/core.js';
 
@@ -21,8 +22,12 @@ export type Folder = { name: string; files: Map<string, Buffer> };
 export type Release = {
   failed: boolean;
   driveClients: number;
-  staged?: Folder;
-  published?: Folder;
+  /** Repeated uploads of one name into one folder. Drive would keep both. */
+  duplicateUploads: number;
+  /** Every new entry of the output folder. Nothing if it was not created. */
+  staged?: Folder[];
+  /** Every new Drive folder. */
+  published: Folder[];
 };
 
 export type ReleaseOptions = {
@@ -51,8 +56,11 @@ export const readFolder = (dir: string): Folder => ({
 });
 
 /** Answers the requests of a release from memory, without a login or network. */
-const createFakeClient = (drive: Folder[], failUploadOf?: string) =>
-  ({
+export const createFakeClient = (drive: Folder[], failUploadOf?: string) => {
+  const uploads = new Set<string>();
+  let duplicateUploads = 0;
+
+  const client = {
     files: {
       create: async ({ requestBody, media }: CreateRequest) => {
         const { name, parents } = requestBody;
@@ -62,12 +70,16 @@ const createFakeClient = (drive: Folder[], failUploadOf?: string) =>
           return { data: { id: String(drive.length - 1), name } };
         }
 
+        const uploadId = `${parents[0]}/${name}`;
+        duplicateUploads += uploads.has(uploadId) ? 1 : 0;
+        uploads.add(uploadId);
+
         const content = Buffer.concat(await (media.body as Readable).toArray());
         if (name === failUploadOf) {
           throw new Error('The fake Drive rejects this upload.');
         }
         drive[Number(parents[0])].files.set(name, content);
-        return { data: { id: `${parents[0]}/${name}`, name } };
+        return { data: { id: uploadId, name } };
       },
       list: async ({ q }: { q: string }) => {
         const [, parent, name] =
@@ -93,11 +105,22 @@ const createFakeClient = (drive: Folder[], failUploadOf?: string) =>
         };
       },
     },
-  }) as unknown as drive_v3.Drive;
+  } as unknown as drive_v3.Drive;
+
+  return { client, getDuplicateUploads: () => duplicateUploads };
+};
 
 /** Folder names have seconds, so a later release must start in a later one. */
 const waitUntilAfter = async (drive: Folder[]) => {
-  while (drive.some(({ name }) => name >= getVersionedDir())) {
+  const [latest = ''] = drive
+    .map(({ name }) => name)
+    .sort()
+    .reverse();
+
+  if (latest > getVersionedDir()) {
+    throw new OracleError('A fake Drive folder is not from the past.');
+  }
+  while (latest === getVersionedDir()) {
     await sleep(POLL_MS);
   }
 };
@@ -123,6 +146,10 @@ export const createReleaser = ({
     const input = path.join(releaseDir, 'bundle.json');
     const outDir = path.join(releaseDir, 'out');
     const folderCount = drive.length;
+    const { client, getDuplicateUploads } = createFakeClient(
+      drive,
+      failUploadOf,
+    );
     let driveClients = 0;
     let failed = false;
 
@@ -147,7 +174,7 @@ export const createReleaser = ({
         },
         createDriveClient: () => {
           driveClients += 1;
-          return createFakeClient(drive, failUploadOf);
+          return client;
         },
       });
     } catch {
@@ -155,17 +182,19 @@ export const createReleaser = ({
       failed = true;
     }
 
-    const [stagingName = ''] = fs.existsSync(outDir)
-      ? fs.readdirSync(outDir)
-      : [];
-    const stagingDir = path.join(outDir, stagingName);
+    const staged = fs.existsSync(outDir)
+      ? fs
+          .readdirSync(outDir)
+          .map((name) => readFolder(path.join(outDir, name)))
+      : undefined;
 
     return {
       failed,
       driveClients,
-      stagingDir,
-      staged: stagingName ? readFolder(stagingDir) : undefined,
-      published: drive[folderCount],
+      duplicateUploads: getDuplicateUploads(),
+      stagingDir: path.join(outDir, staged?.[0]?.name ?? ''),
+      staged,
+      published: drive.slice(folderCount),
     };
   };
 };
