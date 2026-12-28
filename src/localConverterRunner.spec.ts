@@ -1,44 +1,20 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { Presentation_CCLI } from '../proto/presentation';
-import { Font } from '../proto/font';
-import { MANIFEST_FILE_NAME } from './constants';
+import {
+  createSongFileContent,
+  deploymentConfigFixture,
+} from '../mocks/deployment';
 import { convertSongsToPP7FormatLocally } from './localConverterRunner';
-import { Config } from './proPresenter7SongConverter';
 
-const ANY_CONFIG: Config = {
-  arrangementName: 'BES',
-  ccliSettings: {
-    publisher: 'ANY_PUBLISHER',
-    author: 'ANY_AUTHOR',
-    copyrightYear: 2023,
-    album: 'ANY_ALBUM',
-    songNumber: 0,
-  } as Presentation_CCLI,
-  fontConfig: { name: 'ANY_FONT', size: 58 } as Font,
-  graphicSize: { width: 1920, height: 1080 },
-  presentationCategory: 'ANY_CATEGORY',
-  refMacroId: 'ANY_REF_MACRO_ID',
-  refMacroName: 'ANY_REF_MACRO_NAME',
-};
+// Literal on purpose: other tools rely on these names, so a rename must fail.
+const MANIFEST_FILE_NAME = 'manifest.json';
+const DS_STORE_FILE = '.DS_Store';
 
 const FIRST_DEPLOYMENT_DATE = new Date(2024, 3, 9, 17, 18, 5);
 const SECOND_DEPLOYMENT_DATE = new Date(2024, 3, 9, 17, 19, 5);
 const FIRST_DEPLOYMENT_DIR = '2024-04-09-17:18:05';
 const SECOND_DEPLOYMENT_DIR = '2024-04-09-17:19:05';
-
-const createSongFileContent = (id: string, contentHash: string) => `[title]
-Song ${id} {id: {${id}}, contentHash: {${contentHash}}}
-
-[sequence]
-v1,c
-
-[v1]
-Verse of ${id}
-
-[c]
-Chorus of ${id}`;
 
 describe('localConverterRunner', () => {
   let tempDir: string;
@@ -58,7 +34,7 @@ describe('localConverterRunner', () => {
     await convertSongsToPP7FormatLocally({
       sourceDir,
       baseLocalDir,
-      config: ANY_CONFIG,
+      config: deploymentConfigFixture,
     });
   };
 
@@ -211,6 +187,171 @@ describe('localConverterRunner', () => {
       'Ce ma spala de pacat.txt',
       'Song A.txt',
       'Song B.txt',
+    ]);
+  });
+
+  describe('staging manifest', () => {
+    const readManifest = (deploymentDir: string) =>
+      JSON.parse(
+        fs.readFileSync(
+          path.join(baseLocalDir, deploymentDir, MANIFEST_FILE_NAME),
+          'utf8',
+        ),
+      );
+
+    const toRow = (id: string, contentHash = '1', name = `Song ${id}`) => ({
+      id,
+      fileName: `${name}.txt`,
+      contentHash,
+    });
+
+    it.each([
+      {
+        change: 'nothing changed',
+        apply: () => undefined,
+        inventory: [toRow('A'), toRow('B')],
+      },
+      {
+        change: 'a song changed',
+        apply: () => writeSong('Song B.txt', 'B', '2'),
+        inventory: [toRow('A'), toRow('B', '2')],
+      },
+      {
+        change: 'a song was added',
+        apply: () => writeSong('Song C.txt', 'C', '1'),
+        inventory: [toRow('A'), toRow('B'), toRow('C')],
+      },
+      {
+        change: 'a song was renamed',
+        apply: () =>
+          fs.renameSync(
+            path.join(sourceDir, 'Song B.txt'),
+            path.join(sourceDir, 'Renamed B.txt'),
+          ),
+        inventory: [toRow('B', '1', 'Renamed B'), toRow('A')],
+      },
+      {
+        change: 'a song was removed',
+        apply: () => fs.rmSync(path.join(sourceDir, 'Song B.txt')),
+        inventory: [toRow('A')],
+      },
+    ])('lists the full library when $change', async ({ apply, inventory }) => {
+      await deployAt(FIRST_DEPLOYMENT_DATE);
+      apply();
+
+      await deployAt(SECOND_DEPLOYMENT_DATE);
+
+      expect(readManifest(SECOND_DEPLOYMENT_DIR)).toEqual({
+        updatedOn: SECOND_DEPLOYMENT_DIR,
+        inventory,
+      });
+    });
+  });
+
+  it('ignores `.DS_Store` among the songs and the previous deployments', async () => {
+    fs.mkdirSync(path.join(sourceDir, 'nested'));
+    [sourceDir, path.join(sourceDir, 'nested'), baseLocalDir].forEach((dir) =>
+      fs.writeFileSync(path.join(dir, DS_STORE_FILE), 'ANY_FINDER_DATA'),
+    );
+
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+    writeSong('Song B.txt', 'B', '2');
+    await deployAt(SECOND_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(FIRST_DEPLOYMENT_DIR)).toEqual([
+      'Song A.pro',
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+  });
+
+  it('converts a renamed song and reports its old name', async () => {
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+    fs.renameSync(
+      path.join(sourceDir, 'Song B.txt'),
+      path.join(sourceDir, 'Renamed B.txt'),
+    );
+
+    await deployAt(SECOND_DEPLOYMENT_DATE);
+
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      'Renamed B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+    expect(getLoggedMessages()).toContain(
+      'The following songs have been removed: Song B.txt manually.',
+    );
+  });
+
+  it('ignores the forced release that only applies to remote deployments', async () => {
+    const originalForce = process.env.FORCE_RELEASE_OF_ALL_SONGS;
+    process.env.FORCE_RELEASE_OF_ALL_SONGS = 'true';
+
+    try {
+      await deployAt(FIRST_DEPLOYMENT_DATE);
+      await deployAt(SECOND_DEPLOYMENT_DATE);
+    } finally {
+      if (originalForce === undefined) {
+        Reflect.deleteProperty(process.env, 'FORCE_RELEASE_OF_ALL_SONGS');
+      } else {
+        process.env.FORCE_RELEASE_OF_ALL_SONGS = originalForce;
+      }
+    }
+
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      MANIFEST_FILE_NAME,
+    ]);
+  });
+
+  it('compares with the closest deployment even when it is not the newest', async () => {
+    const newestDate = new Date(2024, 3, 10);
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+    writeSong('Song B.txt', 'B', '2');
+    await deployAt(newestDate);
+
+    await deployAt(SECOND_DEPLOYMENT_DATE);
+
+    // The newest manifest already holds this change; the closest one does not.
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+  });
+
+  it('refuses to reuse the folder of a deployment in the same second', async () => {
+    await deployAt(FIRST_DEPLOYMENT_DATE);
+    writeSong('Song C.txt', 'C', '1');
+
+    await expect(deployAt(FIRST_DEPLOYMENT_DATE)).rejects.toThrow(
+      /does exists already/,
+    );
+    expect(listDeploymentDir(FIRST_DEPLOYMENT_DIR)).toEqual([
+      'Song A.pro',
+      'Song B.pro',
+      MANIFEST_FILE_NAME,
+    ]);
+  });
+
+  it.each([
+    ['has no ID', '', /missing an ID/],
+    ['shares the ID of another song', 'A', /There are duplicates: A/],
+  ])('stages nothing when a song %s', async (_case, id, message) => {
+    writeSong('Song C.txt', id, '1');
+
+    await expect(deployAt(FIRST_DEPLOYMENT_DATE)).rejects.toThrow(message);
+    expect(fs.readdirSync(baseLocalDir)).toEqual([]);
+  });
+
+  it('leaves only the staged manifest when the previous one is missing', async () => {
+    fs.mkdirSync(path.join(baseLocalDir, FIRST_DEPLOYMENT_DIR));
+
+    await expect(deployAt(SECOND_DEPLOYMENT_DATE)).rejects.toThrow(/ENOENT/);
+    expect(listDeploymentDir(SECOND_DEPLOYMENT_DIR)).toEqual([
+      MANIFEST_FILE_NAME,
     ]);
   });
 });

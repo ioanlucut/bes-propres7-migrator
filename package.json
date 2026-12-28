@@ -34,9 +34,10 @@
     "test": "is-ci-cli test:ci test:watch",
     "convert:local": "dotenv -e .env.local ts-node runner.ts",
     "convert:remote": "dotenv -e .env.remote ts-node runner.ts",
-    "lint": "eslint src runner.ts index.ts",
+    "lint": "eslint src corpus-oracle mocks runner.ts index.ts",
     "typecheck": "tsc --noEmit",
-    "format:check": "prettier --check src runner.ts index.ts jest.config.ts \"**/*.md\" \".github/**/*.yml\"",
+    "format:check": "prettier --check src corpus-oracle \"mocks/**/*.ts\" runner.ts index.ts jest.config.ts \"**/*.md\" \".github/**/*.yml\"",
+    "test:corpus": "ts-node corpus-oracle/run.ts",
     "test:sync-script": "bash client-sync-macos/template/sync-via-gdrive.test.sh"
   },
   "dependencies": {

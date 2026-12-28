@@ -106,6 +106,7 @@ client-sync-macos/   cron sync from Google Drive to a pending folder, verified a
 client-sync-windows/ the same sync as a Windows scheduled task
 displays-switch/     one-click display layouts for ProPresenter and PowerPoint
 windows-templates/   reference .pro files saved by ProPresenter for Windows
+corpus-oracle/       full-library regression check against the last verified converter
 docs/                guides, reference and explanations
 ```
 
@@ -118,6 +119,7 @@ docs/                guides, reference and explanations
 | `npm run typecheck`        | TypeScript, including the generated protobuf code                      |
 | `npm run format:check`     | Prettier                                                               |
 | `npm run test:sync-script` | Tests the presentation Mac sync script against throwaway folders       |
+| `npm run test:corpus`      | [Checks a full-library build](corpus-oracle/) against the last one     |
 | `npm run convert:local`    | Converts a song folder into `out_temp_for_local/`                      |
 | `npm run convert:remote`   | Converts and uploads the changes to Google Drive                       |
 
