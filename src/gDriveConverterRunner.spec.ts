@@ -25,9 +25,9 @@ const mockCreateDrive = jest.fn();
 
 // The whole Drive client is replaced, so no request or login can happen. These
 // tests pin the requests, not how Drive answers them: real OAuth, result pages
-// beyond the first and retries are not covered, nor is the client that
-// `gDriveService` keeps between runs. A release is not atomic, and the partial
-// folder a failed one leaves in Drive is current behavior, not a guarantee.
+// beyond the first and retries are not covered. A release is not atomic, and the
+// partial folder a failed one leaves in Drive is current behavior, not a
+// guarantee.
 jest.unstable_mockModule('@googleapis/drive', () => ({
   auth: {
     OAuth2: function (...args: unknown[]) {
@@ -149,12 +149,23 @@ describe('gDriveConverterRunner', () => {
   const addDeployment = (name: string, inventory: Manifest['inventory']) =>
     addManifest(addFolder(name), inventory);
 
-  const deploy = () =>
-    convertSongsToPP7FormatRemotely({
+  const deploy = (convert = convertSongsToPP7FormatRemotely) =>
+    convert({
       sourceDir,
       baseLocalDir,
       config: deploymentConfigFixture,
     });
+
+  // A fresh module, because the runner keeps its Drive client between runs.
+  const importNewRunner = async () => {
+    let convert = convertSongsToPP7FormatRemotely;
+    await jest.isolateModulesAsync(async () => {
+      ({ convertSongsToPP7FormatRemotely: convert } =
+        await import('./gDriveConverterRunner.js'));
+    });
+    expect(convert).not.toBe(convertSongsToPP7FormatRemotely);
+    return convert;
+  };
 
   const getUploads = (dir = DEPLOYMENT_DIR) => {
     const folder = entries.find(({ name }) => name === dir);
@@ -456,19 +467,7 @@ describe('gDriveConverterRunner', () => {
     });
 
     it('connects to Drive v3 with the configured OAuth client', async () => {
-      let deployWithNewClient = convertSongsToPP7FormatRemotely;
-      // A fresh module, because the service keeps its client between runs.
-      await jest.isolateModulesAsync(async () => {
-        ({ convertSongsToPP7FormatRemotely: deployWithNewClient } =
-          await import('./gDriveConverterRunner.js'));
-      });
-      expect(deployWithNewClient).not.toBe(convertSongsToPP7FormatRemotely);
-
-      await deployWithNewClient({
-        sourceDir,
-        baseLocalDir,
-        config: deploymentConfigFixture,
-      });
+      await deploy(await importNewRunner());
 
       expect(mockCreateAuthClient).toHaveBeenCalledWith(
         REMOTE_ENV.GDRIVE_BES_CLIENT_ID,
@@ -481,6 +480,29 @@ describe('gDriveConverterRunner', () => {
         version: 'v3',
         auth: mockAuthClient,
       });
+    });
+
+    it('connects at the first request and keeps that client between runs', async () => {
+      const convert = await importNewRunner();
+      writeSong('', '1', 'Song C.txt');
+      await expect(deploy(convert)).rejects.toThrow(/missing an ID/);
+      expect(mockCreateAuthClient).not.toHaveBeenCalled();
+      fs.rmSync(path.join(sourceDir, 'Song C.txt'));
+
+      await deploy(convert);
+      process.env.GDRIVE_BES_CLIENT_ID = 'OTHER_CLIENT_ID';
+      process.env.GDRIVE_ROOT_FOLDER_ID = 'OTHER_ROOT_ID';
+      jest.setSystemTime(new Date(2024, 3, 9, 17, 19, 5));
+      await deploy(convert);
+
+      expect(mockCreateAuthClient.mock.calls).toEqual([
+        [REMOTE_ENV.GDRIVE_BES_CLIENT_ID, REMOTE_ENV.GDRIVE_BES_CLIENT_SECRET],
+      ]);
+      expect(
+        entries
+          .filter(({ mimeType }) => mimeType === FOLDER_MIME_TYPE)
+          .map(({ parent }) => parent),
+      ).toEqual([ROOT_ID, 'OTHER_ROOT_ID']);
     });
   });
 
@@ -603,10 +625,21 @@ describe('gDriveConverterRunner', () => {
       },
     );
 
-    it('publishes nothing when Drive holds a folder that is not a deployment', async () => {
-      addFolder('Unrelated');
+    it.each(['false', 'true'])(
+      'publishes nothing when Drive holds a folder that is not a deployment and force is %s',
+      async (force) => {
+        process.env.FORCE_RELEASE_OF_ALL_SONGS = force;
+        addFolder('Unrelated');
 
-      await expect(deploy()).rejects.toThrow(TypeError);
+        await expect(deploy()).rejects.toThrow(TypeError);
+        expect(startedUploads).toEqual([]);
+      },
+    );
+
+    it('publishes nothing when the closest folder has no normalized name', async () => {
+      addDeployment('2024-4-9-17:00:00', SONGS_A_AND_B);
+
+      await expect(deploy()).rejects.toThrow(/only one manifest file/);
       expect(startedUploads).toEqual([]);
     });
 

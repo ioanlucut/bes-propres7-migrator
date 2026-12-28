@@ -337,6 +337,32 @@ describe('localConverterRunner', () => {
     ]);
   });
 
+  it('names the folder after the time before the songs are read', async () => {
+    const readFileSync = fs.readFileSync;
+    jest.spyOn(fs, 'readFileSync').mockImplementation(((
+      ...args: Parameters<typeof readFileSync>
+    ) => {
+      jest.setSystemTime(SECOND_DEPLOYMENT_DATE);
+      return readFileSync(...args);
+    }) as typeof readFileSync);
+
+    try {
+      await deployAt(FIRST_DEPLOYMENT_DATE);
+    } finally {
+      jest.mocked(fs.readFileSync).mockRestore();
+    }
+
+    expect(fs.readdirSync(baseLocalDir)).toEqual([FIRST_DEPLOYMENT_DIR]);
+  });
+
+  it('looks for the previous manifest under the normalized folder name', async () => {
+    fs.mkdirSync(path.join(baseLocalDir, '2024-4-9-17:18:05'));
+
+    await expect(deployAt(SECOND_DEPLOYMENT_DATE)).rejects.toThrow(
+      new RegExp(`ENOENT.*${FIRST_DEPLOYMENT_DIR}`),
+    );
+  });
+
   it.each([
     ['has no ID', '', /missing an ID/],
     ['shares the ID of another song', 'A', /There are duplicates: A/],
