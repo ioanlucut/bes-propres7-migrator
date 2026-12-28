@@ -1,0 +1,158 @@
+import fs from 'fs';
+import path from 'path';
+import { parseArgs } from 'util';
+import type { createGDriveClient } from '../gDriveClient.js';
+import { parsePresentationConfig } from '../input/presentationConfig.js';
+import { parseSongBundle } from '../input/songBundle.js';
+import { assertInput } from '../input/validation.js';
+import { releaseSongsLocally, releaseSongsToGDrive } from '../releaseSongs.js';
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+const TARGETS = ['local', 'gdrive'] as const;
+const DRIVE_ID = /^[\w-]+$/;
+
+const toOnlyValue = <T>(values: T[] | undefined, flag: string) => {
+  assertInput(
+    values === undefined || values.length === 1,
+    flag,
+    'must be given only once',
+  );
+  return values?.[0];
+};
+
+const toRequiredValue = (values: string[] | undefined, flag: string) => {
+  const value = toOnlyValue(values, flag);
+  assertInput(Boolean(value), flag, 'is required');
+  return value as string;
+};
+
+const parseOptions = (args: string[]) => {
+  // `multiple` makes a repeated flag visible instead of keeping the last one.
+  const { values } = parseArgs({
+    args,
+    options: {
+      input: { type: 'string', multiple: true },
+      config: { type: 'string', multiple: true },
+      'out-dir': { type: 'string', multiple: true },
+      target: { type: 'string', multiple: true },
+      'force-all': { type: 'boolean', multiple: true },
+    },
+  });
+  const inputPath = toRequiredValue(values.input, '--input');
+  const configPath = toRequiredValue(values.config, '--config');
+  const outDir = toRequiredValue(values['out-dir'], '--out-dir');
+  const targetName = toRequiredValue(values.target, '--target');
+  const target = TARGETS.find((name) => name === targetName);
+  const force = toOnlyValue(values['force-all'], '--force-all') ?? false;
+
+  assertInput(path.isAbsolute(outDir), '--out-dir', 'must be an absolute path');
+  assertInput(
+    target !== undefined,
+    '--target',
+    `must be ${TARGETS.join(' or ')}`,
+  );
+  assertInput(
+    !force || target === 'gdrive',
+    '--force-all',
+    'needs --target gdrive',
+  );
+  return { inputPath, configPath, outDir, target, force };
+};
+
+const isTimeZoneName = (timeZone: string) => {
+  try {
+    Intl.DateTimeFormat('en', { timeZone });
+    // Names only, because `TZ` and `Intl` disagree on offsets such as `+02:00`.
+    return /^[A-Z]/i.test(timeZone);
+  } catch {
+    return false;
+  }
+};
+
+// Node.js replaces an unknown zone silently, which would change folder names.
+const assertTimeZone = ({ TZ = '' }: Env) =>
+  assertInput(
+    isTimeZoneName(TZ),
+    'TZ',
+    'must be set to a time zone name such as Europe/Bucharest',
+  );
+
+const readGDriveSettings = (env: Env) => {
+  const getRequired = (name: string) => {
+    const value = env[name];
+    assertInput(Boolean(value?.trim()), name, 'is required');
+    return value as string;
+  };
+
+  assertInput(
+    env.CONNECT_TO_G_DRIVE === 'true',
+    'CONNECT_TO_G_DRIVE',
+    'must be exactly "true" for --target gdrive',
+  );
+  const rootFolderId = getRequired('GDRIVE_ROOT_FOLDER_ID');
+  assertInput(
+    DRIVE_ID.test(rootFolderId),
+    'GDRIVE_ROOT_FOLDER_ID',
+    'must be a Drive folder ID',
+  );
+
+  return {
+    rootFolderId,
+    credentials: {
+      clientId: getRequired('GDRIVE_BES_CLIENT_ID'),
+      clientSecret: getRequired('GDRIVE_BES_CLIENT_SECRET'),
+      refreshToken: getRequired('GDRIVE_BES_CLIENT_REFRESH_TOKEN'),
+    },
+  };
+};
+
+const readJson = (filePath: string, flag: string): unknown => {
+  const bytes = fs.readFileSync(filePath);
+
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    // The original error can quote song text.
+    throw new Error(`${flag} must be a UTF-8 JSON file.`);
+  }
+};
+
+/** Validates everything before the first output folder or Drive request. */
+export const runDeploy = async ({
+  args,
+  env,
+  createDriveClient,
+}: {
+  args: string[];
+  env: Env;
+  createDriveClient: typeof createGDriveClient;
+}) => {
+  const startedAt = new Date();
+  const { inputPath, configPath, outDir, target, force } = parseOptions(args);
+
+  assertTimeZone(env);
+  const gDriveSettings =
+    target === 'gdrive' ? readGDriveSettings(env) : undefined;
+  const release = {
+    songs: parseSongBundle(readJson(inputPath, '--input')),
+    config: parsePresentationConfig(
+      readJson(configPath, '--config'),
+      startedAt.getFullYear(),
+    ),
+    baseLocalDir: outDir,
+    startedAt,
+  };
+
+  if (!gDriveSettings) {
+    await releaseSongsLocally(release);
+    return;
+  }
+
+  const { rootFolderId, credentials } = gDriveSettings;
+  await releaseSongsToGDrive({
+    ...release,
+    gDrive: { getClient: () => createDriveClient(credentials), rootFolderId },
+    force,
+  });
+};

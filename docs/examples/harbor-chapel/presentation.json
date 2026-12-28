@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "arrangementName": "Sunday",
+  "ccliSettings": {
+    "publisher": "Harbor Chapel",
+    "author": "Harbor Chapel Music Team",
+    "copyrightYear": "current",
+    "album": "Harbor Songs {year}",
+    "songNumber": 0
+  },
+  "fontConfig": {
+    "name": "Helvetica-Bold",
+    "size": 64,
+    "bold": true,
+    "family": "Helvetica",
+    "face": "Bold"
+  },
+  "graphicSize": { "width": 1280, "height": 720 },
+  "presentationCategory": "Harbor Worship {year}",
+  "refMacroId": "11111111-2222-4333-8444-555555555555",
+  "refMacroName": "Start Worship"
+}

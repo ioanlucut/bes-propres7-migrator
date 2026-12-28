@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "songs": [
+    {
+      "fileName": "Lantern on the Water.txt",
+      "id": "ExampLeSongLantern1111",
+      "contentHash": "0a1b2c",
+      "title": "Lantern on the Water",
+      "sections": [
+        { "id": "c", "text": "Shine, little lantern,\nshine on the bay." },
+        { "id": "v1.1", "text": "Small boats are waiting" },
+        { "id": "v1.2", "text": "for the turn of the tide." },
+        { "id": "e", "text": "Morning is here." }
+      ],
+      "sequence": ["v1.1", "v1.2", "c", "v1.1", "v1.2", "c", "e"]
+    },
+    {
+      "fileName": "Bells over the Harbor.txt",
+      "id": "ExampLeSongBeLLs222222",
+      "contentHash": "3d4e5f",
+      "title": "Bells over the Harbor",
+      "sections": [
+        { "id": "v1", "text": "Hear the bells across the pier." },
+        { "id": "c1.1", "text": "Ring out, ring low," },
+        { "id": "c1.2", "text": "ring all the boats home." }
+      ],
+      "sequence": ["v1", "c1.1", "c1.2"]
+    }
+  ]
+}
